@@ -61,7 +61,7 @@ El `COSE_Key` se codifica con un encoder mínimo y determinista (mapa de 5 entra
 
 ### D7. `error` estructurado
 
-La respuesta usa `error: { code, message }`. Los códigos son estables y la extensión decide el fallback por código. Se hace fallback para todos salvo `INVALID_STATE`, que se propaga como `DOMException` para impedir registros duplicados.
+La respuesta usa `error: { code, message }`. Los códigos son estables y la extensión decide el fallback por código. Se hace fallback para todos salvo `INVALID_STATE`, que se propaga como `DOMException` para impedir registros duplicados. El `message` es genérico y no filtra rutas ni detalles internos; el detalle completo va a `tracing`.
 
 ### D8. Un único manifest MV3
 
@@ -69,7 +69,7 @@ La respuesta usa `error: { code, message }`. Los códigos son estables y la exte
 
 ### D9. La extensión reconstruye la credencial, no la falsifica
 
-Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se definen `id`, `rawId`, `type`, `response`, `authenticatorAttachment`, `getClientExtensionResults()` y `toJSON()`. El host devuelve `publicKey` (SPKI DER) y `publicKeyAlgorithm` para que `getPublicKey()` y `getPublicKeyAlgorithm()` sean funcionales; `getAuthenticatorData()` se implementa para atestación y `getTransports()` devuelve `[]`. `instanceof` funciona porque el hook vive en el mismo realm (MAIN).
+Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se definen `id`, `rawId`, `type`, `response`, `authenticatorAttachment`, `getClientExtensionResults()` y `toJSON()`. El host devuelve `publicKey` (SPKI DER), `publicKeyAlgorithm` y `authenticatorData` también en registro, de modo que `getPublicKey()`, `getPublicKeyAlgorithm()` y `getAuthenticatorData()` sean funcionales; `getTransports()` devuelve `[]`. `instanceof` funciona porque el hook vive en el mismo realm (MAIN) y captura los prototipos al arrancar.
 
 ### D10. Seguridad del puente
 
@@ -79,25 +79,26 @@ Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se define
 - stdout reservado al protocolo; logs a stderr.
 - SQLite con directorio `0700` y fichero `0600`.
 - Sin credenciales ni claves en la página: el mundo MAIN solo recibe la respuesta WebAuthn.
+- Mensajes de error públicos; los detalles internos nunca salen del proceso.
 
 ### D11. Flujos
 
 **Create:**
 
-1. Validar petición, origen, RP y allowlist.
+1. Validar petición, origen, RP y allowlist; después longitudes, `challenge` y `user.id`.
 2. Decodificar `challenge` y `user.id`; rechazar vacíos o mayores de 64 bytes en `user.id`.
 3. Si `excludeCredentials` contiene un `credential_id` del `rpId` → `INVALID_STATE` sin UV.
-4. Si `require_uv_on_register` → `FP:VERIFY`; sin `MATCH` no se genera ni persiste nada.
-5. Generar clave P-256 y `credential_id`; construir `authData` (`0x45`), COSE_Key, `attestationObject` y `clientDataJSON`.
+4. UV obligatoria si `require_uv_on_register = true` o si el RP envía `userVerification: "required"`. Sin `MATCH` no se genera ni persiste nada. Si no se exige UV, no se contacta con el daemon y el flag UV queda a cero.
+5. Generar clave P-256 y `credential_id`; construir `authData` (`0x45` con UV, `0x41` sin UV), COSE_Key, `attestationObject` y `clientDataJSON`.
 6. Persistir en una transacción con `sign_count = 1`.
-7. Responder con IDs, `clientDataJSON`, `attestationObject`, `publicKey` SPKI y `publicKeyAlgorithm = -7`.
+7. Responder con IDs, `clientDataJSON`, `attestationObject`, `authenticatorData`, `publicKey` SPKI y `publicKeyAlgorithm = -7`.
 
 **Get:**
 
 1. Validar petición, origen y `rpId`.
-2. Buscar credenciales del `rpId`; filtrar por `allowCredentials` si no está vacío. Si no hay → `NOT_ALLOWED` (fallback) antes de UV.
+2. Si `allowCredentials` está vacío → `NOT_ALLOWED` (sin credenciales residentes). Si no, buscar credenciales del `rpId` filtradas por esos IDs; sin coincidencias → `NOT_ALLOWED` (fallback) antes de UV.
 3. `FP:VERIFY` obligatorio; sin `MATCH` → error y sin firma.
-4. Incrementar `sign_count` de forma atómica y leer el nuevo valor.
+4. Incrementar `sign_count` de forma atómica y leer el nuevo valor; si alcanza `u32::MAX`, abortar.
 5. Construir `authData` de 37 bytes (`0x05`), `clientDataJSON`, firmar `authData || SHA-256(clientDataJSON)` y serializar DER.
 6. Responder con `authenticatorData`, `signature`, `userHandle` y `clientDataJSON`.
 
@@ -109,7 +110,7 @@ Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se define
 | `action` desconocida | `UNSUPPORTED_ACTION` | Sí |
 | Origen/RP no permitido | `ORIGIN_NOT_ALLOWED` | Sí |
 | Credencial excluida ya existe | `INVALID_STATE` | **No** (DOMException) |
-| Sin credencial para el RP | `NOT_ALLOWED` | Sí |
+| Sin credencial para el RP o `allowCredentials` vacío | `NOT_ALLOWED` | Sí |
 | Huella no coincide | `USER_VERIFICATION_FAILED` | Sí |
 | Socket ausente/permiso/daemon caído | `DAEMON_UNAVAILABLE` | Sí |
 | Sin respuesta en plazo | `VERIFY_TIMEOUT` | Sí |
@@ -117,10 +118,15 @@ Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se define
 | Firma/clave inválida | `CRYPTO_ERROR` | Sí |
 | Cualquier otro fallo interno | `HOST_INTERNAL` | Sí |
 
+### D13. UV veraz y límites de entrada
+
+El flag UV de `authData` refleja lo que realmente ocurrió: solo se activa tras un `OK:MATCH` fresco. `userVerification: "required"` del RP prevalece sobre `require_uv_on_register = false`. Las entradas se acotan antes de tocar criptografía o disco: frame 1 MiB, `challenge` 1024 B, `user.id` 64 B, textos 256 B, respuesta del daemon 64 KiB.
+
 ## Risks / Trade-offs
 
-- **Flujo usernameless no soportado:** sin credenciales residentes, `allowCredentials` vacío devuelve `NOT_ALLOWED`. Se documenta y se pospone a fase 2.
+- **Flujo usernameless no soportado:** `allowCredentials` vacío devuelve `NOT_ALLOWED` y el navegador usa su autenticador; se documenta y se pospone a fase 2.
 - **Dependencia de sesión logind:** si el host se lanza fuera de una sesión activa, el daemon puede rechazarlo; se traduce a `DAEMON_UNAVAILABLE` y fallback.
 - **Reconstrucción parcial de la API:** algunos RP podrían inspeccionar métodos no implementados; se cubren los usados por Pocket ID y los métodos estándar de lectura.
 - **Claves en claro:** mitigado por permisos; el cifrado en reposo queda como deuda declarada.
 - **Compatibilidad de manifest:** Chrome ≥121 y Firefox ≥128; versiones anteriores quedan fuera de soporte.
+- **Hook global:** la extensión se inyecta en todas las webs https; hay rate limit por documento y el host rechaza orígenes no configurados, pero cada intento ajeno puede lanzar un proceso nativo antes del fallback.

@@ -8,7 +8,7 @@ Define la autenticación WebAuthn: selección de credencial, verificación biom�
 
 ### Requirement: Selección de credencial
 
-El host SHALL buscar credenciales por `rpId` y, si `allowCredentials` no está vacío, MUST limitar la búsqueda a esos IDs. Si no hay coincidencias, MUST responder `NOT_ALLOWED` sin invocar al daemon ni modificar contadores. Con varias coincidencias, SHALL elegir la usada más recientemente.
+El host SHALL buscar credenciales por `rpId` y MUST limitar la búsqueda a los IDs de `allowCredentials` cuando la lista no esté vacía. Si `allowCredentials` está vacío, MUST responder `NOT_ALLOWED` (no se soportan credenciales residentes) sin invocar al daemon ni modificar contadores. Si la lista no está vacía pero ninguna credencial coincide, MUST responder `NOT_ALLOWED` en las mismas condiciones. Con varias coincidencias, SHALL elegir la usada más recientemente.
 
 #### Scenario: Credencial permitida
 
@@ -17,8 +17,8 @@ El host SHALL buscar credenciales por `rpId` y, si `allowCredentials` no está v
 
 #### Scenario: Lista allow vacía
 
-- **WHEN** `allowCredentials = []` y no hay credenciales residentes
-- **THEN** el host responde `NOT_ALLOWED` (fallback)
+- **WHEN** `allowCredentials = []` aunque exista una credencial para el `rpId`
+- **THEN** el host responde `NOT_ALLOWED` sin invocar al daemon y sin tocar el contador
 
 #### Scenario: Ningún ID permitido coincide
 
@@ -46,7 +46,7 @@ Toda firma MUST exigir un `OK:MATCH` fresco del daemon. El host MUST NOT cachear
 
 ### Requirement: Contador monotónico
 
-El host MUST incrementar `sign_count` de forma atómica y usar el nuevo valor en `authData` antes de firmar. Si la actualización falla, MUST abortar sin firma.
+El host MUST incrementar `sign_count` de forma atómica y usar el nuevo valor en `authData` antes de firmar. Si la actualización falla o el contador alcanza `u32::MAX`, MUST abortar sin firma.
 
 #### Scenario: Incremento atómico
 
@@ -56,6 +56,11 @@ El host MUST incrementar `sign_count` de forma atómica y usar el nuevo valor en
 #### Scenario: Fallo de escritura
 
 - **WHEN** SQLite no puede actualizar el contador
+- **THEN** el host responde `STORAGE_ERROR` y no emite firma
+
+#### Scenario: Desbordamiento
+
+- **WHEN** el contador almacenado es `u32::MAX`
 - **THEN** el host responde `STORAGE_ERROR` y no emite firma
 
 ### Requirement: authData de aserción

@@ -36,12 +36,17 @@ El host SHALL generar un `credential_id` aleatorio de exactamente 32 bytes y un 
 
 ### Requirement: authData de atestación
 
-El host MUST construir `authData` con `rpIdHash = SHA-256(rpId)`, `flags = 0x45` (UP + UV + AT), `signCount = 1` en big-endian, AAGUID de 16 bytes a cero, longitud de credencial `0x0020`, el `credential_id` y el `COSE_Key` serializado en CBOR.
+El host MUST construir `authData` con `rpIdHash = SHA-256(rpId)`, `signCount = 1` en big-endian, AAGUID de 16 bytes a cero, longitud de credencial `0x0020`, el `credential_id` y el `COSE_Key` serializado en CBOR. Los flags MUST ser `0x45` (UP + UV + AT) cuando se haya realizado una verificación de usuario fresca y `0x41` (UP + AT) cuando no se haya realizado. El host MUST NOT declarar UV sin un `OK:MATCH` real.
 
 #### Scenario: Layout binario correcto
 
-- **WHEN** se construye `authData` para un `rpId` conocido
+- **WHEN** se construye `authData` para un `rpId` conocido con UV
 - **THEN** los primeros 32 bytes son el SHA-256 del `rpId`, el byte 32 es `0x45`, los bytes 33–36 son `00 00 00 01` y el AAGUID son 16 ceros
+
+#### Scenario: UV desactivada
+
+- **WHEN** no se exige verificación de usuario y el RP no la marca como `required`
+- **THEN** el byte de flags es `0x41`, sin bit UV, y el daemon no se invoca
 
 #### Scenario: Longitud declarada de credencial
 
@@ -64,12 +69,12 @@ El host MUST serializar un `attestationObject` CBOR con `fmt = "none"`, `attStmt
 
 ### Requirement: Verificación de usuario en registro
 
-Si `require_uv_on_register = true`, el host MUST obtener un `OK:MATCH` fresco del daemon antes de generar o persistir la credencial. Si no hay match, el dispositivo no está disponible o se agota el timeout, MUST devolver respectivamente `USER_VERIFICATION_FAILED`, `DAEMON_UNAVAILABLE` o `VERIFY_TIMEOUT` y no dejar rastro en SQLite.
+El host MUST solicitar un `OK:MATCH` fresco al daemon cuando `require_uv_on_register = true` o cuando el RP envíe `userVerification: "required"`. Si no hay match, el dispositivo no está disponible o se agota el timeout, MUST devolver respectivamente `USER_VERIFICATION_FAILED`, `DAEMON_UNAVAILABLE` o `VERIFY_TIMEOUT` y no dejar rastro en SQLite. Si no se exige UV, el host MUST NOT invocar al daemon y MUST omitir el bit UV en `authData`.
 
 #### Scenario: Huella correcta
 
 - **WHEN** el daemon responde `OK:MATCH`
-- **THEN** se crea y persiste la credencial
+- **THEN** se crea y persiste la credencial con flags `0x45`
 
 #### Scenario: Huella incorrecta
 
@@ -78,14 +83,19 @@ Si `require_uv_on_register = true`, el host MUST obtener un `OK:MATCH` fresco de
 
 #### Scenario: UV desactivada
 
-- **WHEN** `require_uv_on_register = false`
-- **THEN** el host no contacta con el daemon y registra la credencial
+- **WHEN** `require_uv_on_register = false` y el RP no exige UV
+- **THEN** el host no contacta con el daemon, registra la credencial con flags `0x41`
+
+#### Scenario: RP exige UV con configuración desactivada
+
+- **WHEN** `require_uv_on_register = false` y el RP envía `userVerification: "required"`
+- **THEN** el host invoca al daemon y solo registra si obtiene `OK:MATCH`
 
 ### Requirement: Respuesta de registro
 
-La respuesta MUST incluir `credentialId` y `rawId` en base64url, `type: "public-key"`, `clientDataJSON`, `attestationObject`, `publicKey` en SPKI DER y `publicKeyAlgorithm = -7`.
+La respuesta MUST incluir `credentialId` y `rawId` en base64url, `type: "public-key"`, `clientDataJSON`, `attestationObject`, `authenticatorData`, `publicKey` en SPKI DER y `publicKeyAlgorithm = -7`.
 
 #### Scenario: Consumidor WebAuthn
 
 - **WHEN** la extensión recibe la respuesta correcta
-- **THEN** puede construir una credencial con `rawId`, `response.clientDataJSON`, `response.attestationObject`, `getPublicKey()` y `getPublicKeyAlgorithm()`
+- **THEN** puede construir una credencial con `rawId`, `response.clientDataJSON`, `response.attestationObject`, `getAuthenticatorData()`, `getPublicKey()` y `getPublicKeyAlgorithm()`
