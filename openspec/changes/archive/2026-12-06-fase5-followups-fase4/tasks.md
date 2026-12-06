@@ -45,6 +45,6 @@
 - [x] `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` en ambas configuraciones
 
 ## M8 — Cierre
-- [ ] `cargo test --all` y `cargo test --all --no-default-features` en verde
-- [ ] `just ext-check && just ext-test` sin regresiones
-- [ ] Auditoría `@rust-reviewer`, PR a `development`, `docs/fase5-followups-fase4.md`, archivar el change
+- [x] `cargo test --all` y `cargo test --all --no-default-features` en verde
+- [x] `just ext-check && just ext-test` sin regresiones
+- [x] Auditoría `@rust-reviewer`, PR a `development`, `docs/fase5-followups-fase4.md`, archivar el change
