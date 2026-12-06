@@ -545,12 +545,21 @@ fn an_insert_with_a_stale_epoch_is_refused_and_persists_nothing() {
     reopened.adopt_session(provider_key()).expect("new key");
     assert_eq!(
         reopened
-            .find(RP, None)
-            .expect("find")
+            .find(RP, Some(&[vec![0xaa; 32]]))
+            .expect("find alice")
             .expect("alice")
             .private_key_der,
         DER_ALICE,
         "the store stays decryptable with the new key"
+    );
+    assert_eq!(
+        reopened
+            .find(RP, Some(&[vec![0xbb; 32]]))
+            .expect("find bob")
+            .expect("bob")
+            .private_key_der,
+        DER_BOB,
+        "bob stays decryptable with the new key"
     );
     assert_eq!(reopened.key_epoch().expect("epoch"), 1);
 }
