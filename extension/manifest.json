@@ -1,9 +1,24 @@
 {
   "manifest_version": 3,
   "name": "immurok Passkey Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Puente WebAuthn/Passkey hacia el autenticador biometrico immurok mediante Native Messaging.",
   "minimum_chrome_version": "121",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "immurok Passkey Bridge",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
   "permissions": ["nativeMessaging"],
   "background": {
     "service_worker": "background.js",

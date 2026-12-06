@@ -115,6 +115,8 @@ mod tests {
                 user_id: b"user".to_vec(),
                 user_name: "\u{1b}[31mred\nfake".to_owned(),
                 private_key_der: vec![0x30],
+                discoverable: false,
+                user_display_name: String::new(),
             })
             .expect("insert");
 

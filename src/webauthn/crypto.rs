@@ -28,7 +28,10 @@ pub fn generate_credential_id() -> [u8; CREDENTIAL_ID_LEN] {
 }
 
 /// A freshly generated or reloaded P-256 signing key.
-#[derive(Clone)]
+///
+/// Deliberately not `Clone`: copying key material around is never needed (the
+/// flow generates or reloads a key per request) and duplicating secrets in
+/// memory should be an explicit decision.
 pub struct CredentialKeypair {
     signing: SigningKey,
 }

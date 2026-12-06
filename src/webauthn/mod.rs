@@ -15,6 +15,6 @@ pub use attestation::{build_attestation_object, build_auth_data as build_attesta
 pub use crypto::{CredentialKeypair, generate_credential_id};
 pub use flow::{Verifier, handle};
 pub use types::{
-    CreateRequest, CredentialDescriptor, GetRequest, NativeRequest, NativeResponse, ResponseData,
-    RpEntity, UserEntity,
+    CreateRequest, CredentialDescriptor, DiscoverableCredential, DiscoverableRequest, GetRequest,
+    NativeRequest, NativeResponse, ResponseData, RpEntity, UserEntity,
 };

@@ -1,6 +1,6 @@
 [package]
 name = "immurok-passkey"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "WebAuthn/Passkey native messaging bridge for the immurok BLE fingerprint authenticator"
 license = "MIT OR Apache-2.0"
@@ -14,7 +14,10 @@ name = "immurok-passkey"
 path = "src/main.rs"
 
 [dependencies]
+age = { version = "0.11", features = ["armor"] }
+argon2 = "0.5"
 base64 = "0.22"
+bech32 = "0.9"
 ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
@@ -31,6 +34,27 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[[test]]
+name = "age_wrapper"
+path = "tests/crypto/age_wrapper.rs"
+
+[[test]]
+name = "storage_migration"
+path = "tests/storage/migration.rs"
+
+[[test]]
+name = "storage_discoverable"
+path = "tests/storage/discoverable.rs"
+
+[[test]]
+name = "storage_encrypted_store"
+path = "tests/storage/encrypted_store.rs"
+
+[[test]]
+name = "storage_pin_rotation"
+path = "tests/storage/pin_rotation.rs"
 
 [dev-dependencies]
 tempfile = "3"

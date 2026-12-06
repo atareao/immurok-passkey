@@ -11,6 +11,17 @@ use tracing::debug;
 
 use crate::error::{Error, ErrorPayload};
 
+/// How a secret field is rendered in `Debug` output.
+const REDACTED: &str = "<redacted>";
+
+/// Renders an optional secret as `None` / `Some("<redacted>")`.
+///
+/// Keeps the *presence* of the secret observable while hiding its value, so a
+/// `Debug` line never carries a PIN.
+fn redacted_secret<T>(secret: &Option<T>) -> Option<&'static str> {
+    secret.as_ref().map(|_| REDACTED)
+}
+
 /// Decodes a strict base64url string without padding.
 ///
 /// # Errors
@@ -133,7 +144,9 @@ where
 }
 
 /// A `create` request.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` is written by hand so the `pin` never reaches a log line.
+#[derive(Clone, Deserialize)]
 pub struct CreateRequest {
     /// Correlation identifier.
     pub id: String,
@@ -155,10 +168,44 @@ pub struct CreateRequest {
     /// Optional user-verification preference (`preferred`, `required`, …).
     #[serde(default, rename = "userVerification")]
     pub user_verification: Option<String>,
+    /// `residentKey` from `PublicKeyCredentialCreationOptions`
+    /// (`required` | `preferred` | `discouraged`).
+    #[serde(default, rename = "residentKey")]
+    pub resident_key: Option<String>,
+    /// Legacy `requireResidentKey` boolean.
+    #[serde(default, rename = "requireResidentKey")]
+    pub require_resident_key: Option<bool>,
+    /// PIN to unlock an encrypted store, when one is required.
+    ///
+    /// Kept as a plain `String`: it is redacted from `Debug`, never logged and
+    /// dropped with the request, but its heap buffer is not wiped on drop. It is
+    /// not wrapped in `Zeroizing` because that would force a custom
+    /// `Deserialize` for a value whose lifetime is a single frame.
+    #[serde(default)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for CreateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRequest")
+            .field("id", &self.id)
+            .field("origin", &self.origin)
+            .field("rp", &self.rp)
+            .field("user", &self.user)
+            .field("challenge", &self.challenge)
+            .field("exclude_credentials", &self.exclude_credentials)
+            .field("user_verification", &self.user_verification)
+            .field("resident_key", &self.resident_key)
+            .field("require_resident_key", &self.require_resident_key)
+            .field("pin", &redacted_secret(&self.pin))
+            .finish()
+    }
 }
 
 /// A `get` request.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Debug` is written by hand so the `pin` never reaches a log line.
+#[derive(Clone, Deserialize)]
 pub struct GetRequest {
     /// Correlation identifier.
     pub id: String,
@@ -179,6 +226,65 @@ pub struct GetRequest {
     /// Optional user-verification preference.
     #[serde(default, rename = "userVerification")]
     pub user_verification: Option<String>,
+    /// Credential the user picked for a usernameless assertion.
+    ///
+    /// Sent after the extension's picker resolves a selection; when present on
+    /// an empty `allowCredentials`, the host signs with exactly this resident
+    /// credential instead of guessing.
+    #[serde(default, rename = "credentialId")]
+    pub credential_id: Option<String>,
+    /// PIN to unlock an encrypted store, when one is required.
+    ///
+    /// Redacted from `Debug`; see [`CreateRequest::pin`] for the
+    /// `Zeroizing` trade-off.
+    #[serde(default)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for GetRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetRequest")
+            .field("id", &self.id)
+            .field("origin", &self.origin)
+            .field("rp_id", &self.rp_id)
+            .field("challenge", &self.challenge)
+            .field("allow_credentials", &self.allow_credentials)
+            .field("user_verification", &self.user_verification)
+            .field("credential_id", &self.credential_id)
+            .field("pin", &redacted_secret(&self.pin))
+            .finish()
+    }
+}
+
+/// A `discoverable` request: list the resident credentials for a relying party.
+///
+/// `Debug` is written by hand so the `pin` never reaches a log line.
+#[derive(Clone, Deserialize)]
+pub struct DiscoverableRequest {
+    /// Correlation identifier.
+    pub id: String,
+    /// Caller origin.
+    pub origin: String,
+    /// Relying party identifier.
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+    /// PIN to unlock an encrypted store, when one is required.
+    ///
+    /// Redacted from `Debug`; see [`CreateRequest::pin`] for the
+    /// `Zeroizing` trade-off.
+    #[serde(default)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for DiscoverableRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoverableRequest")
+            .field("id", &self.id)
+            .field("origin", &self.origin)
+            .field("rp_id", &self.rp_id)
+            .field("pin", &redacted_secret(&self.pin))
+            .finish()
+    }
 }
 
 /// A validated request.
@@ -188,6 +294,13 @@ pub enum NativeRequest {
     Create(CreateRequest),
     /// Authentication.
     Get(GetRequest),
+    /// List resident credentials for a relying party.
+    Discoverable(DiscoverableRequest),
+    /// The page abandoned the ceremony; acknowledge and touch nothing.
+    Cancel {
+        /// Correlation identifier.
+        id: String,
+    },
 }
 
 impl NativeRequest {
@@ -197,6 +310,8 @@ impl NativeRequest {
         match self {
             Self::Create(request) => &request.id,
             Self::Get(request) => &request.id,
+            Self::Discoverable(request) => &request.id,
+            Self::Cancel { id } => id,
         }
     }
 
@@ -206,6 +321,8 @@ impl NativeRequest {
         match self {
             Self::Create(_) => "create",
             Self::Get(_) => "get",
+            Self::Discoverable(_) => "discoverable",
+            Self::Cancel { .. } => "cancel",
         }
     }
 }
@@ -248,9 +365,21 @@ pub fn parse_request(bytes: &[u8]) -> (Option<String>, Result<NativeRequest, Err
         }
     };
 
-    let parsed = match action.as_str() {
-        "create" => serde_json::from_value::<CreateRequest>(value).map(NativeRequest::Create),
-        "get" => serde_json::from_value::<GetRequest>(value).map(NativeRequest::Get),
+    let parsed: Result<NativeRequest, Error> = match action.as_str() {
+        "create" => serde_json::from_value::<CreateRequest>(value)
+            .map(NativeRequest::Create)
+            .map_err(|err| schema_error(&action, &err)),
+        "get" => serde_json::from_value::<GetRequest>(value)
+            .map(NativeRequest::Get)
+            .map_err(|err| schema_error(&action, &err)),
+        "discoverable" => serde_json::from_value::<DiscoverableRequest>(value)
+            .map(NativeRequest::Discoverable)
+            .map_err(|err| schema_error(&action, &err)),
+        // `cancel` is a no-op acknowledgement: it only needs the correlation id.
+        "cancel" => id
+            .clone()
+            .map(|id| NativeRequest::Cancel { id })
+            .ok_or_else(|| Error::InvalidRequest("missing string field `id`".to_owned())),
         other => {
             debug!(action = %other, "unsupported native action");
             return (id, Err(Error::UnsupportedAction(other.to_owned())));
@@ -262,14 +391,25 @@ pub fn parse_request(bytes: &[u8]) -> (Option<String>, Result<NativeRequest, Err
         Err(err) => {
             // The detail is logged locally only; the wire payload stays generic.
             debug!(action = %action, error = %err, "native request failed schema validation");
-            (
-                id,
-                Err(Error::InvalidRequest(format!(
-                    "invalid `{action}` request: {err}"
-                ))),
-            )
+            (id, Err(err))
         }
     }
+}
+
+/// Wraps a `serde` schema failure into the wire-facing [`Error::InvalidRequest`].
+fn schema_error(action: &str, err: &serde_json::Error) -> Error {
+    Error::InvalidRequest(format!("invalid `{action}` request: {err}"))
+}
+
+/// Credential-property output echoed to the client (WebAuthn `credProps`).
+///
+/// This is the chosen way to report residency: `WebAuthn` defines no `RK` flag,
+/// so the signed `authData` stays standards-clean and the client learns about
+/// discoverability from `response.credProps.rk`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CredProperties {
+    /// Whether the credential is resident (discoverable).
+    pub rk: bool,
 }
 
 /// Response payload for a successful `create` or `get`.
@@ -281,6 +421,12 @@ pub struct ResponseData {
     /// Base64url `attestationObject` (registration only).
     #[serde(rename = "attestationObject", skip_serializing_if = "Option::is_none")]
     pub attestation_object: Option<String>,
+    /// `credProps` extension output (registration only).
+    ///
+    /// The only residency signal on the wire; no RFU bit is ever set in the
+    /// signed `authData`.
+    #[serde(rename = "credProps", skip_serializing_if = "Option::is_none")]
+    pub cred_props: Option<CredProperties>,
     /// Base64url authenticator data (assertion only).
     #[serde(rename = "authenticatorData", skip_serializing_if = "Option::is_none")]
     pub authenticator_data: Option<String>,
@@ -296,6 +442,35 @@ pub struct ResponseData {
     /// COSE algorithm identifier (registration only, `-7` for ES256).
     #[serde(rename = "publicKeyAlgorithm", skip_serializing_if = "Option::is_none")]
     pub public_key_algorithm: Option<i64>,
+}
+
+/// One resident credential as sent to the extension's picker.
+///
+/// Metadata only: it never carries key material, only the identifiers and
+/// display fields the picker needs.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoverableCredential {
+    /// Credential identifier, base64url.
+    #[serde(rename = "credentialId")]
+    pub credential_id: String,
+    /// Relying party identifier.
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+    /// User handle, base64url.
+    #[serde(rename = "userHandle")]
+    pub user_handle: String,
+    /// Account name.
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    /// Human readable account name.
+    #[serde(rename = "userDisplayName")]
+    pub user_display_name: String,
+    /// Last successful use, ISO-8601, when known.
+    #[serde(rename = "lastUsedAt", skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    /// Creation time, ISO-8601.
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
 }
 
 /// Top-level response frame.
@@ -317,6 +492,24 @@ pub struct NativeResponse {
     /// WebAuthn response data (success only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<ResponseData>,
+    /// Flat assertion `authenticatorData` (Phase 2 `get` contract).
+    #[serde(rename = "authenticatorData", skip_serializing_if = "Option::is_none")]
+    pub authenticator_data: Option<String>,
+    /// Flat assertion signature (Phase 2 `get` contract).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Flat assertion user handle (Phase 2 `get` contract).
+    #[serde(rename = "userHandle", skip_serializing_if = "Option::is_none")]
+    pub user_handle: Option<String>,
+    /// Signature counter after this assertion (Phase 2 `get` contract).
+    #[serde(rename = "signCount", skip_serializing_if = "Option::is_none")]
+    pub sign_count: Option<u32>,
+    /// Resident credentials for the relying party (`discoverable` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<DiscoverableCredential>>,
+    /// Number of resident credentials (`discoverable` only).
+    #[serde(rename = "totalCount", skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
     /// Structured error (always present, `null` on success).
     pub error: Option<ErrorPayload>,
 }
@@ -332,6 +525,12 @@ impl NativeResponse {
             raw_id: None,
             kind: None,
             response: None,
+            authenticator_data: None,
+            signature: None,
+            user_handle: None,
+            sign_count: None,
+            credentials: None,
+            total_count: None,
             error: Some(err.payload()),
         }
     }
@@ -347,14 +546,84 @@ impl NativeResponse {
             raw_id: Some(encoded),
             kind: Some("public-key".to_owned()),
             response: Some(response),
+            authenticator_data: None,
+            signature: None,
+            user_handle: None,
+            sign_count: None,
+            credentials: None,
+            total_count: None,
             error: None,
         }
     }
 
     /// Builds a successful authentication response.
+    ///
+    /// The assertion is exposed both nested (`response`) as in Phase 1 and
+    /// flattened at the top level as required by the Phase 2 usernameless
+    /// contract. Only public assertion material is copied; key bytes never
+    /// reach this type.
     #[must_use]
-    pub fn asserted(id: String, credential_id: &[u8], response: ResponseData) -> Self {
-        Self::created(id, credential_id, response)
+    pub fn asserted(
+        id: String,
+        credential_id: &[u8],
+        response: ResponseData,
+        sign_count: u32,
+    ) -> Self {
+        let mut native = Self::created(id, credential_id, response);
+        if let Some(data) = &native.response {
+            native.authenticator_data = data.authenticator_data.clone();
+            native.signature = data.signature.clone();
+            native.user_handle = data.user_handle.clone();
+        }
+        native.sign_count = Some(sign_count);
+        native
+    }
+
+    /// Builds a successful `discoverable` listing response.
+    #[must_use]
+    pub fn discovered(
+        id: String,
+        credentials: Vec<DiscoverableCredential>,
+        total_count: usize,
+    ) -> Self {
+        Self {
+            id: Some(id),
+            ok: true,
+            credential_id: None,
+            raw_id: None,
+            kind: None,
+            response: None,
+            authenticator_data: None,
+            signature: None,
+            user_handle: None,
+            sign_count: None,
+            credentials: Some(credentials),
+            total_count: Some(total_count),
+            error: None,
+        }
+    }
+
+    /// Builds a bare `{ ok: true }` acknowledgement for a no-op action.
+    ///
+    /// Carries no payload: used by `cancel`, which must not touch storage and
+    /// whose only observable effect is the echoed correlation id.
+    #[must_use]
+    pub fn acknowledged(id: String) -> Self {
+        Self {
+            id: Some(id),
+            ok: true,
+            credential_id: None,
+            raw_id: None,
+            kind: None,
+            response: None,
+            authenticator_data: None,
+            signature: None,
+            user_handle: None,
+            sign_count: None,
+            credentials: None,
+            total_count: None,
+            error: None,
+        }
     }
 }
 
@@ -402,7 +671,11 @@ mod tests {
                 assert_eq!(create.exclude_credentials.len(), 1);
                 assert_eq!(create.exclude_credentials[0].id, "Y3JlZA");
             }
-            NativeRequest::Get(_) => panic!("expected create"),
+            NativeRequest::Get(_)
+            | NativeRequest::Discoverable(_)
+            | NativeRequest::Cancel { .. } => {
+                panic!("expected create")
+            }
         }
     }
 
@@ -558,7 +831,11 @@ mod tests {
         let request = parsed.expect("valid get");
         match request {
             NativeRequest::Get(get) => assert_eq!(get.rp_id, "auth.example"),
-            NativeRequest::Create(_) => panic!("expected get"),
+            NativeRequest::Create(_)
+            | NativeRequest::Discoverable(_)
+            | NativeRequest::Cancel { .. } => {
+                panic!("expected get")
+            }
         }
     }
 
@@ -636,5 +913,129 @@ mod tests {
         assert_eq!(json["credentialId"], json["rawId"]);
         assert_eq!(json["response"]["clientDataJSON"], "e30");
         assert!(json["response"].get("signature").is_none());
+    }
+
+    #[test]
+    fn parses_cancel_as_a_noop_with_its_correlation_id() {
+        let (id, parsed) = parse_request(br#"{"id":"req-c","action":"cancel"}"#);
+        assert_eq!(id.as_deref(), Some("req-c"));
+        let request = parsed.expect("valid cancel");
+        assert_eq!(request.action_name(), "cancel");
+        assert_eq!(request.id(), "req-c");
+        assert!(matches!(request, NativeRequest::Cancel { .. }));
+    }
+
+    #[test]
+    fn cancel_without_id_is_invalid_request() {
+        let (id, parsed) = parse_request(br#"{"action":"cancel"}"#);
+        assert_eq!(id, None);
+        assert!(matches!(parsed, Err(Error::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn acknowledged_response_is_a_bare_ok_without_payload() {
+        let response = NativeResponse::acknowledged("req-c".to_owned());
+        let json = serde_json::to_value(&response).expect("serialize");
+        assert_eq!(json["id"], "req-c");
+        assert_eq!(json["ok"], true);
+        assert!(json["error"].is_null());
+        for absent in [
+            "credentialId",
+            "rawId",
+            "response",
+            "authenticatorData",
+            "signature",
+            "userHandle",
+            "signCount",
+            "credentials",
+        ] {
+            assert!(json.get(absent).is_none(), "`{absent}` must be absent");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_the_pin_of_every_request() {
+        const PIN: &str = "918273";
+
+        let (_, create) = parse_request(
+            serde_json::json!({
+                "id": "req-create",
+                "action": "create",
+                "origin": "https://auth.example",
+                "rp": { "id": "auth.example", "name": "Example" },
+                "user": { "id": "dXNlcg", "name": "alice", "displayName": "Alice" },
+                "challenge": "Y2hhbGxlbmdl",
+                "pin": PIN,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let (_, get) = parse_request(
+            serde_json::json!({
+                "id": "req-get",
+                "action": "get",
+                "origin": "https://auth.example",
+                "rpId": "auth.example",
+                "challenge": "Y2hhbGxlbmdl",
+                "allowCredentials": [],
+                "pin": PIN,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let (_, discoverable) = parse_request(
+            serde_json::json!({
+                "id": "req-disc",
+                "action": "discoverable",
+                "origin": "https://auth.example",
+                "rpId": "auth.example",
+                "pin": PIN,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+
+        for (label, request) in [
+            ("create", create.expect("create")),
+            ("get", get.expect("get")),
+            ("discoverable", discoverable.expect("discoverable")),
+        ] {
+            let rendered = format!("{request:?}");
+            assert!(!rendered.contains(PIN), "{label} leaks the PIN: {rendered}");
+            assert!(
+                rendered.contains("<redacted>"),
+                "{label} does not mark the PIN as redacted: {rendered}"
+            );
+            // Everything that is not a secret stays visible for diagnostics.
+            assert!(rendered.contains("https://auth.example"));
+            assert!(rendered.contains("auth.example"));
+        }
+    }
+
+    #[test]
+    fn debug_without_a_pin_does_not_claim_a_redaction() {
+        let payload = serde_json::json!({
+            "id": "req-nopin",
+            "action": "discoverable",
+            "origin": "https://auth.example",
+            "rpId": "auth.example",
+        });
+        let (_, parsed) = parse_request(payload.to_string().as_bytes());
+        let rendered = format!("{:?}", parsed.expect("discoverable"));
+        assert!(rendered.contains("pin: None"), "unexpected: {rendered}");
+        assert!(!rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn cred_props_serializes_only_when_present() {
+        let without = serde_json::to_value(ResponseData::default()).expect("serialize");
+        assert!(without.get("credProps").is_none());
+
+        let with = serde_json::to_value(ResponseData {
+            cred_props: Some(CredProperties { rk: true }),
+            ..ResponseData::default()
+        })
+        .expect("serialize");
+        assert_eq!(with["credProps"]["rk"], true);
     }
 }

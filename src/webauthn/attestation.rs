@@ -12,6 +12,13 @@ pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
 /// Attested credential data included flag.
 pub const FLAG_AT: u8 = 0x40;
+/// Bits reserved for future use (`RFU1` = `0x02`, plus the WebAuthn-undefined
+/// `0x20`). Signed authenticator data must never set them.
+///
+/// Residency is **not** a `WebAuthn` flag: it lives in storage and is reported
+/// to the client through `credProps.rk` in the registration response. There is
+/// deliberately no `RK` constant here.
+pub const FLAG_RFU_MASK: u8 = 0x02 | 0x20;
 
 /// AAGUID length in bytes (all zero for `fmt = none`).
 pub const AAGUID_LEN: usize = 16;
@@ -25,7 +32,9 @@ pub const REGISTER_SIGN_COUNT: u32 = 1;
 ///
 /// The flags always include UP and AT; UV is only set when `user_verified` is
 /// true, so the authenticator data reflects whether a fresh biometric check
-/// actually happened.
+/// actually happened. Resident and non-resident credentials produce the exact
+/// same shape: residency is never encoded in the signed bytes and no RFU bit is
+/// set (see [`FLAG_RFU_MASK`]).
 ///
 /// # Errors
 ///
@@ -138,6 +147,19 @@ mod tests {
             build_auth_data(RP_ID, &CREDENTIAL_ID, &tiny_cose(), 1, false).expect("authData");
         assert_eq!(auth_data[32], FLAG_UP | FLAG_AT);
         assert_eq!(auth_data[32], 0x41);
+    }
+
+    #[test]
+    fn auth_data_never_sets_reserved_bits() {
+        for user_verified in [false, true] {
+            let auth_data = build_auth_data(RP_ID, &CREDENTIAL_ID, &tiny_cose(), 1, user_verified)
+                .expect("authData");
+            assert_eq!(
+                auth_data[32] & FLAG_RFU_MASK,
+                0,
+                "user_verified={user_verified}: no RFU bits in the signed authData"
+            );
+        }
     }
 
     #[test]
