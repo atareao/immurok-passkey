@@ -1,12 +1,14 @@
-# Handoff — immurok-passkey — 2026-12-06 (Fase 5 cerrada, PR #13)
+# Handoff — immurok-passkey — 2026-12-06 (Fase 5 fusionada en development)
 
 ## Objetivo
 Puente WebAuthn/Passkey (Native Messaging MV3) para el autenticador biométrico immurok (BLE) en Linux.
 
 ## Estado
 - Fases 2, 3 y 4 fusionadas (PRs #4, #7/#8, #11/#12).
-- **Fase 5** (issue #10): `tpm2` opcional + `key_epoch`. PR **#13** abierto contra `development`
-  (commit `caaec7b`, change `fase5-followups-fase4` archivado, plan en `plans/PLAN-005-ARCHIVED.md`).
+- **Fase 5** (issue #10): `tpm2` opcional + `key_epoch`, **fusionada** en `development`
+  (PR #13 → `3c42172`; change archivado, plan en `plans/PLAN-005-ARCHIVED.md`).
+- Fix del test flaky del epoch: PR #15 → `a34a89f` (issue #14 cerrado). `development` verde en
+  3 pasadas consecutivas de `cargo test --all`.
 - Tests: **367 Rust** con features por defecto (2 `#[ignore]` contra TPM/keyring reales),
   **340** con `--no-default-features`, **69 extensión**. Toolchain 1.100.0 (`rust-toolchain.toml`).
 - **Store real**: `encrypted (schema v3)`, provider `keyring`, `key_epoch` incrementando en cada
@@ -34,10 +36,9 @@ Cambiar de proveedor re-cifra canario + blobs + `provider` + `key_epoch` en una 
 (`rekey conflict: ...`) en lugar de guardar con la clave vieja.
 
 ## Pendiente / próximos pasos
-1. Revisar y fusionar PR #13; comprobar CI (job nuevo `rust-no-default-features`).
-2. Probar la extensión en **Firefox** con `dist/immurok-passkey-0.2.0-firefox.zip`.
-3. Publicación real en stores (`docs/fase2-publicacion-stores.md`).
-4. Follow-ups abiertos: reintento automático de la extensión ante `rekey conflict`, política de
+1. Probar la extensión en **Firefox** con `dist/immurok-passkey-0.2.0-firefox.zip`.
+2. Publicación real en stores (`docs/fase2-publicacion-stores.md`).
+3. Follow-ups abiertos: reintento automático de la extensión ante `rekey conflict`, política de
    PCR del TPM, unificar la doble forma de respuesta (compat Fase 1), UI de cambio de
    proveedor/PIN en la extensión, MFA combinado.
 
