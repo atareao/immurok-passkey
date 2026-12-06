@@ -20,6 +20,19 @@ Define la extensión Manifest V3 que intercepta WebAuthn en la página, media ha
 - **WHEN** la página invoca `navigator.credentials.create({ password })`
 - **THEN** se ejecuta el método original sin intervención
 
+### Requirement: Reenganche frente a terceros
+
+Otro script del mundo MAIN (p. ej. Bitwarden) puede sustituir / después de  mediante asignación directa. El hook SHALL reinstalarse cuando detecte que ya no es el vigente, en ,  de 0/250/2000 ms,  y . En cada reinstalación MUST capturar como fallback la implementación presente en ese momento (puede ser el wrapper de otra extensión) y MUST ser idempotente (sin apilar wrappers propios ni duplicar envíos). MUST NOT definir las propiedades como no escribibles ni romper a otras extensiones.
+
+#### Scenario: Override tardío
+
+- **WHEN** otra extensión reemplaza  después de instalarse el hook
+- **THEN** el reenganche recupera el hook y la petición vuelve a llegar al host nativo
+
+#### Scenario: Fallback encadenado
+
+- **WHEN** el host devuelve un error después del reenganche
+- **THEN** se invoca la implementación capturada en ese ciclo (la de la otra extensión) sin duplicar credenciales
 ### Requirement: Serialización y contexto
 
 El hook MUST convertir `ArrayBuffer` y vistas tipadas a base64url sin padding, incluyendo `challenge`, `user.id`, `excludeCredentials[].id` y `allowCredentials[].id`. MUST enviar `origin = location.origin` y `rpId = options.publicKey.rp.id` o, si falta, el host de la ubicación. MUST asignar un `id` único a cada petición.

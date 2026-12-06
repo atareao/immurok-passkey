@@ -96,7 +96,7 @@ Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se define
 **Get:**
 
 1. Validar petición, origen y `rpId`.
-2. Si `allowCredentials` está vacío → `NOT_ALLOWED` (sin credenciales residentes). Si no, buscar credenciales del `rpId` filtradas por esos IDs; sin coincidencias → `NOT_ALLOWED` (fallback) antes de UV.
+2. Si `allowCredentials` está vacío, seleccionar la credencial del `rpId` solo si hay exactamente una (login usernameless de un único usuario); con cero o varias → `NOT_ALLOWED`. Si la lista no está vacía, buscar credenciales del `rpId` filtradas por esos IDs; sin coincidencias → `NOT_ALLOWED` (fallback) antes de UV.
 3. `FP:VERIFY` obligatorio; sin `MATCH` → error y sin firma.
 4. Incrementar `sign_count` de forma atómica y leer el nuevo valor; si alcanza `u32::MAX`, abortar.
 5. Construir `authData` de 37 bytes (`0x05`), `clientDataJSON`, firmar `authData || SHA-256(clientDataJSON)` y serializar DER.
@@ -122,9 +122,19 @@ Se crea un objeto con `Object.create(PublicKeyCredential.prototype)` y se define
 
 El flag UV de `authData` refleja lo que realmente ocurrió: solo se activa tras un `OK:MATCH` fresco. `userVerification: "required"` del RP prevalece sobre `require_uv_on_register = false`. Las entradas se acotan antes de tocar criptografía o disco: frame 1 MiB, `challenge` 1024 B, `user.id` 64 B, textos 256 B, respuesta del daemon 64 KiB.
 
+### D14. Usernameless con una sola credencial
+
+Pocket ID inicia sesión sin usuario (`allowCredentials: []`). Con exactamente una credencial para el `rpId` el host la selecciona, exige UV y devuelve su `userHandle`; con cero o varias responde `NOT_ALLOWED` y el navegador usa su autenticador.
+
+
+### D15. Reenganche del hook
+
+Bitwarden instala su script FIDO2 en el mundo MAIN después de  y asigna  sobre nuestro hook, que es escribible. Resultado observado: el sensor no parpadea y aparece su UI porque el host nativo nunca se invoca. El hook se reinstala en varios ciclos (microtask, 0/250/2000 ms, , ) capturando como fallback la implementación vigente, de modo que el puente recupera prioridad y el fallback sigue llegando a la otra extensión. No se usan propiedades no escribibles ni polling: si un tercero inyecta después de , gana él.
+
 ## Risks / Trade-offs
 
-- **Flujo usernameless no soportado:** `allowCredentials` vacío devuelve `NOT_ALLOWED` y el navegador usa su autenticador; se documenta y se pospone a fase 2.
+
+- **Usernameless limitado:** `allowCredentials` vacío solo funciona con una única credencial del `rpId`; con varias se devuelve `NOT_ALLOWED` y se cae al autenticador del navegador. Las credenciales residentes completas quedan para fase 2.
 - **Dependencia de sesión logind:** si el host se lanza fuera de una sesión activa, el daemon puede rechazarlo; se traduce a `DAEMON_UNAVAILABLE` y fallback.
 - **Reconstrucción parcial de la API:** algunos RP podrían inspeccionar métodos no implementados; se cubren los usados por Pocket ID y los métodos estándar de lectura.
 - **Claves en claro:** mitigado por permisos; el cifrado en reposo queda como deuda declarada.

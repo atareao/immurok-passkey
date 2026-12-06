@@ -8,17 +8,27 @@ Define la autenticación WebAuthn: selección de credencial, verificación biom�
 
 ### Requirement: Selección de credencial
 
-El host SHALL buscar credenciales por `rpId` y MUST limitar la búsqueda a los IDs de `allowCredentials` cuando la lista no esté vacía. Si `allowCredentials` está vacío, MUST responder `NOT_ALLOWED` (no se soportan credenciales residentes) sin invocar al daemon ni modificar contadores. Si la lista no está vacía pero ninguna credencial coincide, MUST responder `NOT_ALLOWED` en las mismas condiciones. Con varias coincidencias, SHALL elegir la usada más recientemente.
+El host SHALL buscar credenciales por `rpId` y MUST limitar la búsqueda a los IDs de `allowCredentials` cuando la lista no está vacía. Si `allowCredentials` está vacío, MUST seleccionar la credencial del `rpId` únicamente cuando exista **exactamente una**; con cero o con dos o más MUST responder `NOT_ALLOWED` sin invocar al daemon ni modificar contadores. Si la lista no está vacía pero ninguna credencial coincide, MUST responder `NOT_ALLOWED` en las mismas condiciones. Con varias coincidencias dentro de la lista, SHALL elegir la usada más recientemente.
 
 #### Scenario: Credencial permitida
 
 - **WHEN** existe una credencial para el `rpId` y su ID figura en `allowCredentials`
 - **THEN** el host continúa con la verificación biométrica
 
-#### Scenario: Lista allow vacía
+#### Scenario: Lista allow vacía con una única credencial
 
-- **WHEN** `allowCredentials = []` aunque exista una credencial para el `rpId`
+- **WHEN** `allowCredentials = []` y existe exactamente una credencial para el `rpId`
+- **THEN** el host la selecciona, exige UV y firma con el `userHandle` almacenado
+
+#### Scenario: Lista allow vacía sin credenciales
+
+- **WHEN** `allowCredentials = []` y no hay ninguna credencial para el `rpId`
 - **THEN** el host responde `NOT_ALLOWED` sin invocar al daemon y sin tocar el contador
+
+#### Scenario: Lista allow vacía con varias credenciales
+
+- **WHEN** `allowCredentials = []` y hay dos o más credenciales para el `rpId`
+- **THEN** el host responde `NOT_ALLOWED` sin invocar al daemon y sin tocar contadores
 
 #### Scenario: Ningún ID permitido coincide
 

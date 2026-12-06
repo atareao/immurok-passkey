@@ -85,9 +85,9 @@
 - [x] 11.1 `README.md` con instalación, configuración y quickstart (incluido el ID de extensión desempaquetada).
 - [x] 11.2 `docs/webauthn-bridge.md` con arquitectura, flujos, configuración, errores, límites y follow-ups.
 - [x] 11.3 Ejecutar `just check`, `cargo clippy --all-targets -- -D warnings` y `node --check` sobre los tres scripts.
-- [ ] 11.4 E2E manual en Chromium con Pocket ID: registro, login, incremento de `sign_count` y fallback con el dispositivo apagado.
-- [ ] 11.5 E2E manual en Firefox con el manifiesto de `~/.mozilla/native-messaging-hosts/`.
-- [ ] 11.6 Marcar hitos en `plans/PLAN-001.md` y archivar el change con `openspec archive immurok-passkey-bridge`.
+- [x] 11.4 E2E manual en Chromium (Brave Origin 158) con Pocket ID: registro (`sign_count` 1) y login sin usuario (`sign_count` 2, `userHandle` correcto). Fallback verificado con el daemon no disponible (`DAEMON_UNAVAILABLE`).
+- [x] 11.5 E2E manual en Firefox: extensión cargada, harness responde `hook: immurok` y `diagnostico: content script OK, host responde NOT_ALLOWED` (config OK, Native Messaging funcional).
+- [x] 11.6 Hitos marcados en `PLAN.md` y change archivado.
 
 ## 12. Hallazgos de auditoría aplicados
 

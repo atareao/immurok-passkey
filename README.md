@@ -148,8 +148,9 @@ extensión (`node --check` + `jq`).
 
 ## Limitaciones (v0.1)
 
-- Sin credenciales residentes ni flujo usernameless: `allowCredentials` vacío
-  devuelve `NOT_ALLOWED` y el navegador usa su autenticador.
+- Usernameless solo con una credencial por RP: `allowCredentials` vacío se resuelve
+  si el `rpId` tiene exactamente una; con varias, `NOT_ALLOWED` y autenticador del
+  navegador.
 - Claves privadas sin cifrar en reposo; la protección es el permiso `0600`.
 - Solo frame superior: WebAuthn dentro de iframes no pasa por el puente.
 - La extensión se inyecta en todas las webs `https`, aunque el host rechaza

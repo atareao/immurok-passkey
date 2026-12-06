@@ -120,7 +120,7 @@ Petición `create`:
   "rp": { "id": "auth.example.es", "name": "Pocket ID" },
   "user": { "id": "b64url", "name": "lorenzo", "displayName": "Lorenzo" },
   "challenge": "b64url",
-  "excludeCredentials": ["b64url"]
+  "excludeCredentials": [{ "type": "public-key", "id": "b64url" }]
 }
 ```
 
@@ -133,7 +133,7 @@ Petición `get`:
   "origin": "https://auth.example.es",
   "rpId": "auth.example.es",
   "challenge": "b64url",
-  "allowCredentials": ["b64url"]
+  "allowCredentials": [{ "type": "public-key", "id": "b64url" }]
 }
 ```
 
@@ -175,7 +175,7 @@ Respuesta con error:
 | `UNSUPPORTED_ACTION` | `action` desconocida | Sí |
 | `ORIGIN_NOT_ALLOWED` | Origen o `rpId` fuera de allowlist, o no emparejados | Sí |
 | `INVALID_STATE` | Credencial excluida ya registrada | **No**: `DOMException` `InvalidStateError` |
-| `NOT_ALLOWED` | Sin credencial, `allowCredentials` vacío | Sí |
+| `NOT_ALLOWED` | Sin credencial, o `allowCredentials` vacío con 0 o ≥2 credenciales del RP | Sí |
 | `USER_VERIFICATION_FAILED` | `OK:NO_MATCH` | Sí |
 | `DAEMON_UNAVAILABLE` | Socket ausente, permiso denegado, `DENY:*`, `ERROR:*` | Sí |
 | `VERIFY_TIMEOUT` | Sin respuesta en `verify_timeout_secs` | Sí |
@@ -269,6 +269,7 @@ y abre `http://localhost:8000/harness.html` con `"localhost"` en la allowlist.
 | D11 | Flujos `create`/`get` con exclusión antes de UV y UV obligatoria en `get`. |
 | D12 | Mapeo estable de errores a códigos y decisión de fallback. |
 | D13 | UV veraz en `authData` y límites de entrada antes de criptografía o disco. |
+| D14 | Usernameless con una sola credencial: se selecciona si es única; con 0 o varias, `NOT_ALLOWED`. |
 
 Detalle completo en `PLAN.md` y en `openspec/changes/immurok-passkey-bridge/design.md`.
 
@@ -296,8 +297,10 @@ CI: `.github/workflows/ci.yml` ejecuta los mismos comandos en cada PR y push a
 
 ## Limitaciones y follow-ups
 
-- Sin credenciales residentes ni usernameless: `allowCredentials` vacío devuelve
-  `NOT_ALLOWED` y el sitio usa el autenticador del navegador.
+- Usernameless solo con una credencial por RP: `allowCredentials` vacío se resuelve
+  si el `rpId` tiene exactamente una credencial; con varias se devuelve `NOT_ALLOWED`
+  y el sitio usa el autenticador del navegador. Las credenciales residentes completas
+  quedan para la fase 2.
 - Claves privadas sin cifrar en reposo; el cifrado (passphrase o clave del
   llavero) queda para la fase 2.
 - Solo frame superior; WebAuthn en iframes no se intercepta.

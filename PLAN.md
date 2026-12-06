@@ -7,7 +7,7 @@
 | Issue | [atareao/immurok-passkey#1](https://github.com/atareao/immurok-passkey/issues/1) |
 | Rama | `feature/001-webauthn-bridge` (desde `development`) |
 | Change OpenSpec | `openspec/changes/immurok-passkey-bridge/` |
-| Estado | **PROPUESTO — pendiente de aprobación del usuario** |
+| Estado | **COMPLETADO — E2E verificado en Brave Origin + Firefox harness** |
 | Fecha | 2026-12-05 |
 
 ## 1. Objetivo
@@ -159,7 +159,7 @@ Prueba manual E2E:
 
 | Riesgo | Impacto | Mitigación |
 |---|---|---|
-| Pocket ID usa flujo *usernameless* (allowCredentials vacío) | `NOT_ALLOWED` y fallback permanente | v0.1 soporta flujo con usuario; documentar limitación y planificar credenciales residentes en fase 2. |
+| Pocket ID usa flujo *usernameless* (allowCredentials vacío) | Sin login si no se selecciona credencial | D14: con una única credencial del `rpId` se selecciona y se devuelve `userHandle`; con varias, fallback documentado. |
 | El gate BLE tarda más que el timeout | Falsos `VERIFY_TIMEOUT` | Default 40 s y validación de mínimo 35 s; la extensión espera 60 s. |
 | El daemon rechaza al uid sin sesión logind | `DAEMON_UNAVAILABLE` | Requisito documentado: host lanzado desde sesión gráfica activa; mensaje claro en `stderr`. |
 | Reconstrucción de `PublicKeyCredential` incompleta | Webs que inspeccionan la credencial fallan | Implementar `rawId`, `response.*`, `getClientExtensionResults`, `toJSON`, `getPublicKey`, `getAuthenticatorData`, `getPublicKeyAlgorithm` y `getTransports`. |
