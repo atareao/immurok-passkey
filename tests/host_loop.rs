@@ -1,10 +1,15 @@
 //! Integration tests for the native host loop over a real frame stream.
 
 use std::io::Cursor;
+use std::path::PathBuf;
 
 use immurok_passkey::Config;
-use immurok_passkey::ipc::{read_frame, write_frame};
+use immurok_passkey::crypto::{MasterKey, UnlockProvider};
+use immurok_passkey::ipc::{Verification, read_frame, write_frame};
 use immurok_passkey::run_host_with;
+use immurok_passkey::run_host_with_deps;
+use immurok_passkey::storage::sqlite::{CredentialStore, NewCredential};
+use immurok_passkey::webauthn::flow::Verifier;
 
 fn config() -> Config {
     Config::from_parts(
@@ -158,4 +163,106 @@ fn cancel_is_acknowledged_without_a_database() {
     assert!(responses[0]["error"].is_null());
     assert!(responses[0].get("signature").is_none());
     assert!(responses[0].get("credentialId").is_none());
+}
+
+const REKEY_PIN: &str = "viejo";
+const REKEY_BYTE: u8 = 0x42;
+
+/// Re-keys the store from inside user verification, i.e. after `create`
+/// resolved its session but before it writes the credential.
+struct RekeyingVerifier {
+    path: PathBuf,
+}
+
+impl Verifier for RekeyingVerifier {
+    fn verify(&self) -> Verification {
+        let mut rival = CredentialStore::open_encrypted(&self.path, REKEY_PIN).expect("rival open");
+        rival
+            .rekey(&MasterKey::new([REKEY_BYTE; 32]), UnlockProvider::Keyring)
+            .expect("rival rekey");
+        Verification::Verified
+    }
+}
+
+fn rekeying_config() -> Config {
+    Config::from_parts(
+        "/run/immurok/pam.sock",
+        40,
+        vec!["auth.example".to_owned()],
+        true,
+        Vec::new(),
+    )
+    .expect("valid config")
+}
+
+fn create_request() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "id": "req-create",
+        "action": "create",
+        "origin": "https://auth.example",
+        "rp": { "id": "auth.example", "name": "Example" },
+        "user": { "id": "dXNlcg", "name": "alice", "displayName": "Alice" },
+        "challenge": "Y2hhbGxlbmdl",
+        "excludeCredentials": [],
+        "pin": REKEY_PIN
+    }))
+    .expect("json")
+}
+
+/// `resolve_session` -> `rekey` -> `create`/INSERT: the epoch guard makes the
+/// write fail, and the wire answer names the conflict as a storage error.
+#[test]
+fn create_after_a_concurrent_rekey_is_a_storage_error_naming_the_conflict() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    {
+        let store = CredentialStore::open(&path).expect("open v1");
+        store
+            .insert(NewCredential {
+                credential_id: vec![0xaa; 32],
+                rp_id: "auth.example".to_owned(),
+                rp_name: "Example".to_owned(),
+                user_id: b"alice".to_vec(),
+                user_name: "alice".to_owned(),
+                private_key_der: vec![0x30, 0x82, 0x01, 0x20, 0xde, 0xad, 0xbe, 0x01],
+                discoverable: false,
+                user_display_name: String::new(),
+            })
+            .expect("seed credential");
+    }
+    {
+        let mut store = CredentialStore::open(&path).expect("reopen v1");
+        store.migrate_to_encrypted(REKEY_PIN).expect("migrate");
+    }
+    let mut store = CredentialStore::open_encrypted(&path, REKEY_PIN).expect("open encrypted");
+
+    let payload = create_request();
+    let mut input = Vec::new();
+    write_frame(&mut input, &payload).expect("frame input");
+    let mut output = Vec::new();
+    run_host_with_deps(
+        &rekeying_config(),
+        None,
+        Some(&mut store),
+        &RekeyingVerifier { path },
+        Cursor::new(input),
+        &mut output,
+    )
+    .expect("host loop");
+
+    let mut cursor = Cursor::new(output);
+    let frame = read_frame(&mut cursor)
+        .expect("read response")
+        .expect("one response frame");
+    let response: serde_json::Value = serde_json::from_slice(&frame).expect("response JSON");
+    assert_eq!(response["id"], "req-create");
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "STORAGE_ERROR");
+    let message = response["error"]["message"]
+        .as_str()
+        .expect("error message is a string");
+    assert!(
+        message.starts_with("rekey conflict"),
+        "the wire message names the conflict: {message:?}"
+    );
 }

@@ -8,6 +8,7 @@
 pub mod age_wrapper;
 pub mod keyring_provider;
 pub mod provider;
+#[cfg(feature = "tpm2")]
 pub mod tpm_provider;
 
 pub use age_wrapper::{
@@ -18,4 +19,5 @@ pub use keyring_provider::{
     KeyringProvider, SecretServiceStore, SecretStore, generate_master_key, keyring_account,
 };
 pub use provider::UnlockProvider;
+#[cfg(feature = "tpm2")]
 pub use tpm_provider::{TpmBackend, TpmProvider, TssBackend, tpm_blob_path};

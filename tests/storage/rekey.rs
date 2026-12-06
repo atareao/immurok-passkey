@@ -3,19 +3,26 @@
 //! `storage_config.provider` always move together.
 
 use std::path::Path;
+#[cfg(feature = "tpm2")]
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(feature = "tpm2")]
+use immurok_passkey::crypto::AgeEncryptor;
 use immurok_passkey::crypto::UnlockProvider;
+#[cfg(feature = "tpm2")]
 use immurok_passkey::crypto::tpm_provider::TPM_BLOB_NAME;
+#[cfg(feature = "tpm2")]
 use immurok_passkey::crypto::tpm_provider::test_support::MemoryTpm;
-use immurok_passkey::crypto::{AgeEncryptor, Argon2Params, MasterKey};
+use immurok_passkey::crypto::{Argon2Params, MasterKey};
 use immurok_passkey::error::Error;
 use immurok_passkey::storage::sqlite::{CredentialStore, NewCredential};
 
 const RP: &str = "auth.example";
 const PIN: &str = "viejo";
+/// PIN the store is moved to when a test needs to resolve a fresh session.
+const NEW_PIN: &str = "nuevo";
 const DER_ALICE: [u8; 8] = [0x30, 0x82, 0x01, 0x20, 0xde, 0xad, 0xbe, 0x01];
 const DER_BOB: [u8; 8] = [0x30, 0x82, 0x01, 0x20, 0xde, 0xad, 0xbe, 0x02];
 
@@ -271,15 +278,18 @@ fn rotate_pin_is_rejected_when_the_provider_is_not_pin() {
 // ---- provider transitions involving tpm2 ----------------------------------
 
 /// Opens `path` with a software TPM, so no hardware is needed.
+#[cfg(feature = "tpm2")]
 fn open_with_tpm(path: &Path, tpm: &Arc<MemoryTpm>) -> CredentialStore {
     CredentialStore::open_with_tpm_backend(path, tpm.clone()).expect("open with the software TPM")
 }
 
+#[cfg(feature = "tpm2")]
 fn tpm_blob(path: &Path) -> std::path::PathBuf {
     path.parent().expect("database dir").join(TPM_BLOB_NAME)
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn moving_from_pin_to_tpm2_reencrypts_and_drops_the_pin_gate() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -327,6 +337,7 @@ fn moving_from_pin_to_tpm2_reencrypts_and_drops_the_pin_gate() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn moving_from_tpm2_back_to_pin_reencrypts_and_removes_the_sealed_blob() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -374,6 +385,7 @@ fn moving_from_tpm2_back_to_pin_reencrypts_and_removes_the_sealed_blob() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn a_failed_rekey_from_tpm2_leaves_the_sealed_blob_and_provider_intact() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -426,4 +438,154 @@ fn a_failed_rekey_from_tpm2_leaves_the_sealed_blob_and_provider_intact() {
     reopened
         .unlock_with_provider(None)
         .expect("the previous provider stays in force");
+}
+
+// ---- key_epoch ------------------------------------------------------------
+
+#[test]
+fn rekey_increments_the_key_epoch_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    encrypted_database(&path);
+
+    let mut store = CredentialStore::open_encrypted(&path, PIN).expect("open unlocked");
+    assert_eq!(
+        store.key_epoch().expect("epoch"),
+        0,
+        "a v3 store starts at 0"
+    );
+    store
+        .rekey(&provider_key(), UnlockProvider::Keyring)
+        .expect("rekey");
+    assert_eq!(
+        store.key_epoch().expect("epoch"),
+        1,
+        "commit bumps the epoch"
+    );
+    drop(store);
+
+    let reopened = CredentialStore::open(&path).expect("open locked");
+    assert_eq!(
+        reopened.key_epoch().expect("epoch"),
+        1,
+        "the bump is on disk"
+    );
+}
+
+#[test]
+fn a_failed_rekey_keeps_the_key_epoch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    encrypted_database(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw open");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_canary BEFORE UPDATE ON storage_config
+             WHEN NEW.key = 'canary'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated commit failure');
+             END;",
+        )
+        .expect("install failure trigger");
+    }
+
+    let mut store = CredentialStore::open_encrypted(&path, PIN).expect("open unlocked");
+    let err = store
+        .rekey(&provider_key(), UnlockProvider::Keyring)
+        .expect_err("the simulated failure must surface");
+    assert!(matches!(err, Error::StorageError(_)), "got {err:?}");
+    assert_eq!(store.key_epoch().expect("epoch"), 0, "no epoch change");
+    assert_eq!(
+        raw_config(&path, "provider").as_deref(),
+        Some("pin"),
+        "no provider change"
+    );
+    CredentialStore::open_encrypted(&path, PIN).expect("the old PIN still opens it");
+}
+
+#[test]
+fn an_insert_with_a_stale_epoch_is_refused_and_persists_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    encrypted_database(&path);
+
+    let mut store = CredentialStore::open_encrypted(&path, PIN).expect("open unlocked");
+    let session = store
+        .resolve_session(Some(PIN))
+        .expect("resolve")
+        .expect("a pin session");
+    assert_eq!(session.key_epoch(), 0, "the session captures the epoch");
+
+    store
+        .rekey(&provider_key(), UnlockProvider::Keyring)
+        .expect("rekey");
+    assert_eq!(store.key_epoch().expect("epoch"), 1);
+
+    let err = store
+        .insert_with(
+            &session,
+            credential(
+                &[0xcc; 32],
+                "carol",
+                [0x30, 0x82, 0x01, 0x20, 0xde, 0xad, 0xbe, 0x03],
+                false,
+            ),
+        )
+        .expect_err("the stale session must not write");
+    assert!(matches!(err, Error::EpochConflict), "got {err:?}");
+    assert_eq!(store.list().expect("list").len(), 2, "no row was added");
+    assert!(
+        !store.exists(RP, &[0xcc; 32]).expect("exists"),
+        "the stale credential never reached the table"
+    );
+    drop(store);
+
+    // The store is not wedged: the new key opens it and it still writes.
+    let mut reopened = CredentialStore::open(&path).expect("open locked");
+    reopened.adopt_session(provider_key()).expect("new key");
+    assert_eq!(
+        reopened
+            .find(RP, None)
+            .expect("find")
+            .expect("alice")
+            .private_key_der,
+        DER_ALICE,
+        "the store stays decryptable with the new key"
+    );
+    assert_eq!(reopened.key_epoch().expect("epoch"), 1);
+}
+
+#[test]
+fn an_insert_with_the_current_epoch_is_persisted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    encrypted_database(&path);
+
+    let mut store = CredentialStore::open_encrypted(&path, PIN).expect("open unlocked");
+    let salt = store.required_salt().expect("salt");
+    let new_key = immurok_passkey::crypto::AgeEncryptor::derive_master_key(
+        NEW_PIN,
+        &salt,
+        &Argon2Params::default(),
+    )
+    .expect("derive the new PIN key");
+    store.rekey(&new_key, UnlockProvider::Pin).expect("rekey");
+    let session = store
+        .resolve_session(Some(NEW_PIN))
+        .expect("resolve")
+        .expect("a pin session");
+    assert_eq!(session.key_epoch(), 1, "the session sees the new epoch");
+
+    store
+        .insert_with(
+            &session,
+            credential(
+                &[0xcc; 32],
+                "carol",
+                [0x30, 0x82, 0x01, 0x20, 0xde, 0xad, 0xbe, 0x03],
+                true,
+            ),
+        )
+        .expect("the current epoch commits");
+    assert_eq!(store.list().expect("list").len(), 3);
 }

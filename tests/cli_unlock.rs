@@ -17,8 +17,11 @@ use immurok_passkey::crypto::UnlockProvider;
 use immurok_passkey::crypto::keyring_provider::SecretStore;
 use immurok_passkey::crypto::keyring_provider::keyring_account;
 use immurok_passkey::crypto::keyring_provider::test_support::MemorySecretStore;
+#[cfg(feature = "tpm2")]
 use immurok_passkey::crypto::tpm_provider::TPM_BLOB_NAME;
+#[cfg(feature = "tpm2")]
 use immurok_passkey::crypto::tpm_provider::TpmBackend;
+#[cfg(feature = "tpm2")]
 use immurok_passkey::crypto::tpm_provider::test_support::MemoryTpm;
 use immurok_passkey::error::Error;
 use immurok_passkey::storage::sqlite::{CredentialStore, NewCredential};
@@ -121,11 +124,13 @@ impl SecretStore for CorruptingSecretStore {
 }
 
 /// A TPM that seals for real but unseals to a *different* key.
+#[cfg(feature = "tpm2")]
 #[derive(Debug)]
 struct CorruptingTpm {
     inner: MemoryTpm,
 }
 
+#[cfg(feature = "tpm2")]
 impl TpmBackend for CorruptingTpm {
     fn seal(&self, key: &MasterKey) -> Result<Vec<u8>, Error> {
         self.inner.seal(key)
@@ -165,6 +170,10 @@ fn provider_reports_pin_on_a_cleartext_store() {
     assert!(report.contains("pin"), "names the provider: {report:?}");
     assert!(report.contains("schema v1"), "names the schema: {report:?}");
     assert!(
+        report.contains("key_epoch: 0"),
+        "a cleartext store reports epoch 0: {report:?}"
+    );
+    assert!(
         report.contains("not encrypted"),
         "reports the cleartext store: {report:?}"
     );
@@ -182,8 +191,12 @@ fn provider_reports_the_encrypted_store_and_the_default_provider() {
 
     let report = text(&out);
     assert!(report.contains("pin"), "names the provider: {report:?}");
-    assert!(report.contains("schema v2"), "names the schema: {report:?}");
-    assert!(report.contains("encrypted"), "reports v2: {report:?}");
+    assert!(report.contains("schema v3"), "names the schema: {report:?}");
+    assert!(report.contains("encrypted"), "reports v3: {report:?}");
+    assert!(
+        report.contains("key_epoch: 0"),
+        "a freshly migrated store reports epoch 0: {report:?}"
+    );
     assert!(
         !report.contains("not encrypted"),
         "v2 is never reported as cleartext: {report:?}"
@@ -205,11 +218,65 @@ fn provider_never_modifies_the_store() {
     unlock::provider(&store, &mut out).expect("provider");
 
     let report = text(&out);
-    assert!(report.contains("schema v2"), "reports v2: {report:?}");
+    assert!(report.contains("schema v3"), "reports v3: {report:?}");
     assert_eq!(
         std::fs::read(&path).expect("read database"),
         before,
         "`unlock provider` is read-only"
+    );
+}
+
+#[test]
+fn provider_reports_tpm2_from_the_config_in_every_build() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    seed_v2(&path);
+    // `tpm2` is a persisted value, not a compiled one: it must be reported (and
+    // parsed) whether or not the `tpm2` feature is present. No TPM access and
+    // no TPM-only import is involved, so this runs in both builds.
+    // (The feature only gates the implementation, never the provider value.)
+    let conn = rusqlite::Connection::open(&path).expect("raw open");
+    conn.execute(
+        "UPDATE storage_config SET value = 'tpm2' WHERE key = 'provider'",
+        [],
+    )
+    .expect("record the tpm2 provider");
+
+    let store = CredentialStore::open_read_only(&path).expect("open read-only");
+    let mut out = Vec::new();
+    unlock::provider(&store, &mut out).expect("provider");
+
+    let report = text(&out);
+    assert!(report.contains("tpm2"), "names the provider: {report:?}");
+    assert!(report.contains("schema v3"), "names the schema: {report:?}");
+    assert!(
+        !report.contains("not encrypted"),
+        "v2 is never reported as cleartext: {report:?}"
+    );
+}
+
+/// Scenario: `unlock provider` reports the epoch, before and after a rekey.
+#[test]
+fn provider_reports_the_key_epoch_without_asking_for_secrets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    seed_v2(&path);
+
+    let mut store = CredentialStore::open(&path).expect("open");
+    store.unlock_with_provider(Some(PIN)).expect("unlock");
+    store
+        .rekey(&MasterKey::new([0x77; 32]), UnlockProvider::Keyring)
+        .expect("rekey");
+
+    let store = CredentialStore::open_read_only(&path).expect("open read-only");
+    let mut out = Vec::new();
+    unlock::provider(&store, &mut out).expect("provider");
+    let report = text(&out);
+    assert!(report.contains("keyring"), "names the provider: {report:?}");
+    assert!(report.contains("schema v3"), "names the schema: {report:?}");
+    assert!(
+        report.contains("key_epoch: 1"),
+        "the rekey bump is reported: {report:?}"
     );
 }
 
@@ -585,15 +652,18 @@ fn set_pin_when_the_keyring_entry_is_gone_is_unlock_unavailable() {
 
 // ---- unlock set-tpm2 ------------------------------------------------------
 
+#[cfg(feature = "tpm2")]
 fn open_with_tpm(path: &Path, tpm: &Arc<MemoryTpm>) -> CredentialStore {
     CredentialStore::open_with_tpm_backend(path, tpm.clone()).expect("open with the software TPM")
 }
 
+#[cfg(feature = "tpm2")]
 fn sealed_blob(path: &Path) -> PathBuf {
     path.parent().expect("database dir").join(TPM_BLOB_NAME)
 }
 
 /// Moves the store at `path` to `tpm2` through the CLI function.
+#[cfg(feature = "tpm2")]
 fn switch_to_tpm2(path: &Path, tpm: &Arc<MemoryTpm>) {
     let mut store = open_with_tpm(path, tpm);
     let mut out = Vec::new();
@@ -601,6 +671,7 @@ fn switch_to_tpm2(path: &Path, tpm: &Arc<MemoryTpm>) {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_tpm2_seals_the_key_and_reesals_the_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -646,6 +717,7 @@ fn set_tpm2_seals_the_key_and_reesals_the_store() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_tpm2_without_a_tpm_leaves_the_store_intact() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -678,6 +750,7 @@ fn set_tpm2_without_a_tpm_leaves_the_store_intact() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_tpm2_twice_is_a_no_op() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -699,6 +772,7 @@ fn set_tpm2_twice_is_a_no_op() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_tpm2_aborts_when_the_blob_does_not_unseal_to_the_same_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -733,6 +807,7 @@ fn set_tpm2_aborts_when_the_blob_does_not_unseal_to_the_same_key() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn a_failed_rekey_from_pin_removes_the_new_sealed_blob() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -766,6 +841,7 @@ fn a_failed_rekey_from_pin_removes_the_new_sealed_blob() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_tpm2_is_not_a_noop_without_the_blob() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -796,6 +872,7 @@ fn set_tpm2_is_not_a_noop_without_the_blob() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_pin_from_tpm2_needs_only_the_new_pin() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -823,6 +900,7 @@ fn set_pin_from_tpm2_needs_only_the_new_pin() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_keyring_from_tpm2_unseals_the_current_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -850,6 +928,7 @@ fn set_keyring_from_tpm2_unseals_the_current_key() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn set_pin_when_the_sealed_blob_is_gone_is_unlock_unavailable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");
@@ -1189,6 +1268,7 @@ fn a_short_new_pin_is_a_usage_error_and_leaves_the_store_byte_identical() {
 }
 
 #[test]
+#[cfg(feature = "tpm2")]
 fn unlock_set_tpm2_without_a_tpm_exits_one_and_leaves_the_store_untouched() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("credentials.db");

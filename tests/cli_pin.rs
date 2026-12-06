@@ -271,7 +271,7 @@ fn pin_status_reports_the_schema_through_the_environment() {
 
     let output = run_binary(dir.path(), &["pin", "status"]);
     let stdout = text(&output.stdout);
-    assert!(stdout.contains("schema v2"), "reports v2: {stdout:?}");
+    assert!(stdout.contains("schema v3"), "reports v3: {stdout:?}");
     assert!(
         stdout.contains("encrypted"),
         "reports the encrypted store: {stdout:?}"

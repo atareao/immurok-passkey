@@ -36,6 +36,28 @@ jobs:
       - name: Run tests
         run: cargo test --all
 
+  # Matriz de compilación: sin `tpm2` el crate no enlaza `libtss2`, así que no
+  # instalamos `libtss2-dev` aquí a propósito. Si el build la pidiera, el job
+  # fallaría y delataría una fuga de dependencias del feature opcional.
+  rust-no-default-features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ runner.os }}-rust-nodefault-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install native dependencies (D-Bus only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Lint code (no default features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Run tests (no default features)
+        run: cargo test --all --no-default-features
+
   extension:
     runs-on: ubuntu-latest
     steps:

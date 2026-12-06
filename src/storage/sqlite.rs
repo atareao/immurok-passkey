@@ -12,9 +12,15 @@
 //!   ciphertext bound to a PIN-derived master key, and `private_key_der` is
 //!   `NULL`. Metadata (relying party, user handle, counters) stays in the
 //!   clear.
+//! - **v3 (encrypted + generation):** v2 plus the `storage_config.key_epoch`
+//!   column. `rekey` bumps it inside its transaction and every insert checks it
+//!   inside its own write, so a request that captured an older key generation
+//!   can never persist a credential sealed with a replaced key. Opening a v2
+//!   store migrates it to v3 with a plain `ALTER TABLE`: no blob is rewritten
+//!   and no extra secret is asked for.
 //!
-//! `storage_config` records `schema_version`, the store-wide Argon2 `kdf_salt`
-//! and a `canary` blob. The canary is a fixed 16-byte plaintext encrypted with
+//! `storage_config` records `schema_version`, the store-wide Argon2 `kdf_salt`,
+//! a `canary` blob, the active `provider` and the `key_epoch` column. The canary is a fixed 16-byte plaintext encrypted with
 //! the master key: opening a store derives the key and decrypts the canary, so
 //! a wrong PIN is detected without touching any credential.
 //!
@@ -34,7 +40,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rusqlite::types::Value;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params, params_from_iter,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use tracing::debug;
 
@@ -44,6 +51,7 @@ use crate::crypto::age_wrapper::{
 };
 use crate::crypto::keyring_provider::{KeyringProvider, SecretServiceStore, SecretStore};
 use crate::crypto::provider::UnlockProvider;
+#[cfg(feature = "tpm2")]
 use crate::crypto::tpm_provider::{TpmBackend, TpmProvider, TssBackend};
 use crate::error::Error;
 
@@ -66,8 +74,10 @@ const CONFIG_PROVIDER: &str = "provider";
 
 /// Schema version of a cleartext database (Fase 1).
 const SCHEMA_VERSION_CLEAR: u32 = 1;
-/// Schema version of an encrypted database.
+/// First schema version that keeps the keys encrypted.
 const SCHEMA_VERSION_ENCRYPTED: u32 = 2;
+/// Current schema version: encrypted keys plus the `key_epoch` generation.
+const SCHEMA_VERSION_CURRENT: u32 = 3;
 
 /// Fixed plaintext encrypted into the canary, used to validate the PIN.
 const CANARY_PLAINTEXT: &[u8] = b"immurok-canary!\x00";
@@ -99,8 +109,9 @@ CREATE TABLE IF NOT EXISTS credentials (
 );
 CREATE INDEX IF NOT EXISTS idx_credentials_rp_id ON credentials (rp_id);
 CREATE TABLE IF NOT EXISTS storage_config (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
+    key       TEXT PRIMARY KEY,
+    value     TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -119,6 +130,12 @@ const V2_COLUMNS: [(&str, &str); 3] = [
         "ALTER TABLE credentials ADD COLUMN user_display_name TEXT NOT NULL DEFAULT ''",
     ),
 ];
+
+/// Column added by v3, with the `ALTER TABLE` used on v2 databases.
+const V3_CONFIG_COLUMN: (&str, &str) = (
+    "key_epoch",
+    "ALTER TABLE storage_config ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 0",
+);
 
 /// Indexes that must exist in every version.
 const INDEXES: &str = "
@@ -229,7 +246,8 @@ pub struct DiscoverableEntry {
 /// Schema version of the credential database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationStatus {
-    /// `1` = cleartext, `2` = encrypted at rest.
+    /// `1` = cleartext, `2` = encrypted at rest, `3` = encrypted plus the
+    /// `key_epoch` generation.
     pub schema_version: u32,
 }
 
@@ -240,8 +258,8 @@ pub struct MigrationReport {
     pub migrated: usize,
     /// Rows that needed no work (already encrypted, or without key material).
     pub skipped: usize,
-    /// Whether the database was already at schema version 2.
-    pub already_v2: bool,
+    /// Whether the database was already at the current encrypted schema (`v3`).
+    pub already_v3: bool,
 }
 
 /// A per-request unlock session.
@@ -253,6 +271,28 @@ pub struct MigrationReport {
 /// [`CredentialStore::open`].
 pub struct UnlockSession {
     encryptor: AgeEncryptor,
+    /// `key_epoch` read when the session was resolved.
+    key_epoch: u64,
+    /// Provider that supplied the key for this session.
+    provider: UnlockProvider,
+}
+
+impl UnlockSession {
+    /// Key generation this session's master key belongs to.
+    ///
+    /// [`CredentialStore::insert_with`] re-checks it inside the write, so a
+    /// session resolved before a [`CredentialStore::rekey`] cannot persist a
+    /// credential sealed with the replaced key.
+    #[must_use]
+    pub fn key_epoch(&self) -> u64 {
+        self.key_epoch
+    }
+
+    /// Provider that resolved this session.
+    #[must_use]
+    pub fn provider(&self) -> UnlockProvider {
+        self.provider
+    }
 }
 
 impl std::fmt::Debug for UnlockSession {
@@ -507,6 +547,7 @@ pub struct CredentialStore {
     keyring: Option<KeyringProvider>,
     /// Injected TPM backend (tests, headless hosts). When absent the store
     /// falls back to the real `tss-esapi` backend on demand.
+    #[cfg(feature = "tpm2")]
     tpm: Option<TpmProvider>,
 }
 
@@ -568,7 +609,9 @@ impl CredentialStore {
         path: &Path,
         secrets: Arc<dyn SecretStore>,
     ) -> Result<Self, Error> {
-        Self::open_with_backends(path, Some(secrets), None)
+        let mut store = Self::open(path)?;
+        store.keyring = Some(KeyringProvider::for_database(secrets, path));
+        Ok(store)
     }
 
     /// Opens an existing database for metadata reads without applying the
@@ -613,6 +656,7 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Same as [`Self::open`].
+    #[cfg(feature = "tpm2")]
     pub fn open_with_backends(
         path: &Path,
         secrets: Option<Arc<dyn SecretStore>>,
@@ -633,6 +677,7 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Same as [`Self::open`].
+    #[cfg(feature = "tpm2")]
     pub fn open_with_tpm_backend(path: &Path, backend: Arc<dyn TpmBackend>) -> Result<Self, Error> {
         Self::open_with_backends(path, None, Some(backend))
     }
@@ -710,7 +755,11 @@ impl CredentialStore {
         if !canary_matches(&encryptor, &read_canary_ciphertext(&self.conn)?) {
             return Err(Error::InvalidPin);
         }
-        Ok(UnlockSession { encryptor })
+        Ok(UnlockSession {
+            encryptor,
+            key_epoch: self.key_epoch()?,
+            provider: self.provider()?,
+        })
     }
 
     /// Builds and caches a session from a raw 32-byte master key.
@@ -745,7 +794,11 @@ impl CredentialStore {
                 "the provider key does not decrypt this store".to_owned(),
             ));
         }
-        Ok(UnlockSession { encryptor })
+        Ok(UnlockSession {
+            encryptor,
+            key_epoch: self.key_epoch()?,
+            provider: self.provider()?,
+        })
     }
 
     /// Handle to the Secret Service entry that belongs to this store.
@@ -783,6 +836,7 @@ impl CredentialStore {
     ///
     /// Returns [`Error::StorageError`] for an in-memory store, whose sealed
     /// blob path is derived from the database path and therefore has none.
+    #[cfg(feature = "tpm2")]
     pub fn tpm_provider(&self) -> Result<TpmProvider, Error> {
         if let Some(provider) = &self.tpm {
             return Ok(provider.clone());
@@ -796,6 +850,33 @@ impl CredentialStore {
         Ok(TpmProvider::for_database(Arc::new(TssBackend::new()), path))
     }
 
+    /// Unseals the `tpm2` provider key and turns it into a session.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::tpm_provider`] and [`Self::session_from_master`].
+    #[cfg(feature = "tpm2")]
+    fn resolve_tpm2_session(&self) -> Result<Option<UnlockSession>, Error> {
+        let key = self.tpm_provider()?.load()?;
+        self.session_from_master(key).map(Some)
+    }
+
+    /// Fails every `tpm2` store in a build without the `tpm2` feature.
+    ///
+    /// No TPM library is linked into this build, so a store whose provider is
+    /// `tpm2` cannot be unlocked any other way.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`Error::UnlockUnavailable`] mentioning `built without tpm2
+    /// support`.
+    #[cfg(not(feature = "tpm2"))]
+    fn resolve_tpm2_session(&self) -> Result<Option<UnlockSession>, Error> {
+        Err(Error::UnlockUnavailable(
+            "built without tpm2 support".to_owned(),
+        ))
+    }
+
     /// Resolves the session the active unlock provider demands, without caching it.
     ///
     /// - v1 (cleartext): `Ok(None)`, no key involved (Phase 1 compatibility).
@@ -805,6 +886,10 @@ impl CredentialStore {
     /// - `tpm2`: the key is unsealed from `<db_dir>/master.key.tpm`; a `pin` is
     ///   ignored. A missing blob, another machine's blob or an unreachable TPM
     ///   is [`Error::UnlockUnavailable`].
+    ///
+    /// The returned session also carries the `key_epoch` and the provider that
+    /// were in force when the key was derived; the `create` path hands that
+    /// epoch to [`Self::insert_with`], which re-checks it inside the write.
     ///
     /// # Errors
     ///
@@ -823,10 +908,7 @@ impl CredentialStore {
                 let key = self.keyring_provider()?.load()?;
                 self.session_from_master(key).map(Some)
             }
-            UnlockProvider::Tpm2 => {
-                let key = self.tpm_provider()?.load()?;
-                self.session_from_master(key).map(Some)
-            }
+            UnlockProvider::Tpm2 => self.resolve_tpm2_session(),
         }
     }
 
@@ -861,8 +943,9 @@ impl CredentialStore {
     /// Encrypts every cleartext private key in place (v1 -> v2).
     ///
     /// The whole rewrite runs in a single immediate transaction: a failure
-    /// leaves the database untouched. When the database is already v2 the PIN
-    /// is still validated (and the session cached) but nothing is rewritten.
+    /// leaves the database untouched. When the database is already encrypted
+    /// (v3) the PIN is still validated (and the session cached) but nothing is
+    /// rewritten.
     ///
     /// # Errors
     ///
@@ -875,7 +958,7 @@ impl CredentialStore {
             return Ok(MigrationReport {
                 migrated: 0,
                 skipped: self.count_cleartext_rows()?,
-                already_v2: true,
+                already_v3: true,
             });
         }
 
@@ -971,7 +1054,7 @@ impl CredentialStore {
         set_config(
             &transaction,
             CONFIG_SCHEMA_VERSION,
-            &SCHEMA_VERSION_ENCRYPTED.to_string(),
+            &SCHEMA_VERSION_CURRENT.to_string(),
         )?;
         set_config(&transaction, CONFIG_KDF_SALT, &BASE64.encode(salt))?;
         set_config(
@@ -988,11 +1071,11 @@ impl CredentialStore {
             .map_err(|err| Error::StorageError(format!("commit migration: {err}")))?;
 
         self.encryptor = Some(encryptor);
-        debug!(migrated, skipped, "credentials database migrated to v2");
+        debug!(migrated, skipped, "credentials database migrated to v3");
         Ok(MigrationReport {
             migrated,
             skipped,
-            already_v2: false,
+            already_v3: false,
         })
     }
 
@@ -1076,6 +1159,12 @@ impl CredentialStore {
                 &BASE64.encode(&canary.ciphertext),
             )?;
             set_config(&transaction, CONFIG_PROVIDER, provider.as_str())?;
+            // Same transaction as the blobs and the provider: a request that
+            // captured the previous epoch can no longer pass its insert guard
+            // once this commits, and a rollback leaves the epoch untouched.
+            transaction
+                .execute("UPDATE storage_config SET key_epoch = key_epoch + 1", [])
+                .map_err(|err| Error::StorageError(format!("bump key_epoch: {err}")))?;
 
             transaction
                 .commit()
@@ -1182,6 +1271,37 @@ impl CredentialStore {
         })
     }
 
+    /// Key generation (`key_epoch`) of the store.
+    ///
+    /// [`Self::rekey`] bumps it inside the same transaction that re-seals the
+    /// canary and the blobs, so it changes if and only if the master key on disk
+    /// changed. Every row of `storage_config` carries the same value (the v3
+    /// `ALTER TABLE` default and the `rekey` bump keep them in step), which is
+    /// why the aggregate read is unambiguous.
+    ///
+    /// A cleartext (v1) store and a file that predates v3 both report `0`: that
+    /// is also the value a freshly migrated store starts from, so it never
+    /// collides with a generation produced by a `rekey`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] when the column cannot be read.
+    pub fn key_epoch(&self) -> Result<u64, Error> {
+        if !table_columns(&self.conn, "storage_config")?.contains(V3_CONFIG_COLUMN.0) {
+            return Ok(0);
+        }
+        let epoch: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(key_epoch), 0) FROM storage_config",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| Error::StorageError(format!("read key_epoch: {err}")))?;
+        u64::try_from(epoch)
+            .map_err(|_| Error::StorageError(format!("invalid key_epoch `{epoch}`")))
+    }
+
     /// Number of credentials whose key material is encrypted at rest.
     ///
     /// Rows without key material (`encrypted_blob IS NULL`) are not counted, so
@@ -1207,35 +1327,48 @@ impl CredentialStore {
     /// Inserts a new credential. A duplicate `credential_id` fails without
     /// overwriting the existing row.
     ///
-    /// On an encrypted (v2) store the private key is sealed into
+    /// On an encrypted (v2/v3) store the private key is sealed into
     /// `encrypted_blob`; the row is only written once the store is unlocked
     /// ([`Self::open_encrypted`], [`Self::unlock`] + [`Self::insert_with`]).
+    /// This cached-session variant trusts the store's own key, so it does not
+    /// re-check the generation; the `create` path uses [`Self::insert_with`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::StorageError`] on SQLite failures, including duplicates,
     /// and when an encrypted store is locked.
     pub fn insert(&self, credential: NewCredential) -> Result<(), Error> {
-        self.insert_inner(credential, self.encryptor.as_ref())
+        self.insert_inner(credential, self.encryptor.as_ref(), None)
     }
 
     /// [`Self::insert`] with an explicit per-request [`PinSession`].
     ///
+    /// The session's [`PinSession::key_epoch`] is re-checked **inside** the
+    /// write: the guard and the row are one statement, so a [`Self::rekey`]
+    /// that committed after the session was resolved makes it write nothing.
+    ///
     /// # Errors
     ///
-    /// See [`Self::insert`].
+    /// See [`Self::insert`], plus [`Error::EpochConflict`] when the store was
+    /// re-keyed after the session was resolved: no row is persisted in that
+    /// case.
     pub fn insert_with(
         &self,
         session: &PinSession,
         credential: NewCredential,
     ) -> Result<(), Error> {
-        self.insert_inner(credential, Some(&session.encryptor))
+        self.insert_inner(
+            credential,
+            Some(&session.encryptor),
+            Some(session.key_epoch),
+        )
     }
 
     fn insert_inner(
         &self,
         credential: NewCredential,
         encryptor: Option<&AgeEncryptor>,
+        expected_epoch: Option<u64>,
     ) -> Result<(), Error> {
         let (private_key_der, encrypted_blob) = match encryptor {
             Some(encryptor) => (
@@ -1248,16 +1381,29 @@ impl CredentialStore {
             None => (Some(credential.private_key_der), None),
         };
 
-        self.conn
+        // `None` disables the guard; the value is compared by SQLite below.
+        let epoch_guard = expected_epoch
+            .map(|epoch| {
+                i64::try_from(epoch)
+                    .map_err(|_| Error::StorageError(format!("invalid key_epoch `{epoch}`")))
+            })
+            .transpose()?;
+
+        // Single statement: the epoch check and the row write share one
+        // implicit transaction, so no `rekey` can commit in between. `changed`
+        // counts exactly the rows the guard let through.
+        let changed = self
+            .conn
             .execute(
                 "INSERT INTO credentials (
                     credential_id, rp_id, rp_name, user_id, user_name,
                     private_key_der, encrypted_blob, discoverable, user_display_name,
                     sign_count, created_at, last_used_at
-                 ) VALUES (
+                 ) SELECT
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1,
                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NULL
-                 )",
+                 WHERE ?10 IS NULL
+                    OR (SELECT MAX(key_epoch) FROM storage_config) = ?10",
                 params![
                     credential.credential_id,
                     credential.rp_id,
@@ -1268,10 +1414,19 @@ impl CredentialStore {
                     encrypted_blob,
                     credential.discoverable,
                     credential.user_display_name,
+                    epoch_guard,
                 ],
             )
             .map_err(|err| Error::StorageError(format!("insert credential: {err}")))?;
-        Ok(())
+        if changed == 1 {
+            return Ok(());
+        }
+        if expected_epoch.is_some() {
+            return Err(Error::EpochConflict);
+        }
+        Err(Error::StorageError(
+            "insert credential: no row was written".to_owned(),
+        ))
     }
 
     /// Whether `credential_id` already exists for `rp_id`.
@@ -1697,30 +1852,19 @@ impl CredentialStore {
             encryptor: None,
             db_path: None,
             keyring: None,
+            #[cfg(feature = "tpm2")]
             tpm: None,
         })
     }
 
     /// Reads `storage_config`, returning `None` for a missing key.
     fn config_get(&self, key: &str) -> Result<Option<String>, Error> {
-        self.conn
-            .query_row(
-                "SELECT value FROM storage_config WHERE key = ?1",
-                params![key],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|err| Error::StorageError(format!("read storage_config.{key}: {err}")))
+        config_get(&self.conn, key)
     }
 
     /// Schema version stored in `storage_config` (`1` when absent).
     fn schema_version(&self) -> Result<u32, Error> {
-        match self.config_get(CONFIG_SCHEMA_VERSION)? {
-            None => Ok(SCHEMA_VERSION_CLEAR),
-            Some(raw) => raw
-                .parse::<u32>()
-                .map_err(|_| Error::StorageError(format!("invalid schema_version `{raw}`"))),
-        }
+        config_schema_version(&self.conn)
     }
 
     /// Whether the database is at v2 (encrypted at rest).
@@ -1761,36 +1905,92 @@ impl CredentialStore {
 const NOT_ENCRYPTED: &str =
     "credentials database is not encrypted (schema v1): run 'immurok-passkey pin migrate' first";
 
-/// Applies the schema and adds the v2 columns to legacy databases.
+/// Column names of `table`, as reported by `PRAGMA table_info`.
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, Error> {
+    let mut columns = HashSet::new();
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|err| Error::StorageError(format!("read {table} columns: {err}")))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| Error::StorageError(format!("read {table} columns: {err}")))?;
+    for column in rows {
+        columns
+            .insert(column.map_err(|err| Error::StorageError(format!("read column name: {err}")))?);
+    }
+    Ok(columns)
+}
+
+/// Applies the schema, adds the v2 columns and migrates an encrypted v2
+/// database to v3.
+///
+/// The v2 -> v3 step only adds `storage_config.key_epoch` (default `0`) and
+/// records the new version: no blob is re-encrypted, no secret is needed and a
+/// cleartext (v1) store keeps its version, so it is never mistaken for an
+/// encrypted one.
 fn ensure_schema(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(SCHEMA)
         .map_err(|err| Error::StorageError(format!("apply schema: {err}")))?;
 
-    let mut columns = HashSet::new();
-    {
-        let mut statement = conn
-            .prepare("PRAGMA table_info(credentials)")
-            .map_err(|err| Error::StorageError(format!("read credentials columns: {err}")))?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|err| Error::StorageError(format!("read credentials columns: {err}")))?;
-        for column in rows {
-            columns.insert(
-                column.map_err(|err| Error::StorageError(format!("read column name: {err}")))?,
-            );
-        }
-    }
-
+    let credentials_columns = table_columns(conn, "credentials")?;
     for (name, ddl) in V2_COLUMNS {
-        if !columns.contains(name) {
+        if !credentials_columns.contains(name) {
             conn.execute_batch(ddl)
                 .map_err(|err| Error::StorageError(format!("add column {name}: {err}")))?;
         }
     }
 
+    let (name, ddl) = V3_CONFIG_COLUMN;
+    if !table_columns(conn, "storage_config")?.contains(name) {
+        // `BEGIN IMMEDIATE` serialises concurrent opens: the loser waits for
+        // the winner, then sees the column in the re-check and skips the
+        // `ALTER`. Without it two processes opening the same v2 store could
+        // both pass `table_columns` and one would abort with `duplicate column
+        // name`, turning a normal start-up into a failure.
+        let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|err| Error::StorageError(format!("begin v3 migration: {err}")))?;
+        if !table_columns(&transaction, "storage_config")?.contains(name) {
+            transaction
+                .execute_batch(ddl)
+                .map_err(|err| Error::StorageError(format!("add column {name}: {err}")))?;
+        }
+        transaction
+            .commit()
+            .map_err(|err| Error::StorageError(format!("commit v3 migration: {err}")))?;
+    }
+    if config_schema_version(conn)? == SCHEMA_VERSION_ENCRYPTED {
+        set_config(
+            conn,
+            CONFIG_SCHEMA_VERSION,
+            &SCHEMA_VERSION_CURRENT.to_string(),
+        )?;
+        debug!("credentials database migrated to v3");
+    }
+
     conn.execute_batch(INDEXES)
         .map_err(|err| Error::StorageError(format!("create indexes: {err}")))?;
     Ok(())
+}
+
+/// Schema version recorded in `storage_config` (`1` when absent).
+fn config_schema_version(conn: &Connection) -> Result<u32, Error> {
+    match config_get(conn, CONFIG_SCHEMA_VERSION)? {
+        None => Ok(SCHEMA_VERSION_CLEAR),
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| Error::StorageError(format!("invalid schema_version `{raw}`"))),
+    }
+}
+
+/// Reads a `storage_config` key, returning `None` when it is absent.
+fn config_get(conn: &Connection, key: &str) -> Result<Option<String>, Error> {
+    conn.query_row(
+        "SELECT value FROM storage_config WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|err| Error::StorageError(format!("read storage_config.{key}: {err}")))
 }
 
 /// Writes a `storage_config` key inside `conn` (or a transaction).

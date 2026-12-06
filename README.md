@@ -42,17 +42,22 @@ antes de reenviar y el host ata `origin` ↔ `rpId` contra su allowlist.
 - Rust 1.85 o superior (edition 2024) para compilar. La versión está fijada en
   `rust-toolchain.toml` (1.100.0) y `rustup` la instala sola al ejecutar `cargo`
   dentro del repo.
-- Dependencias nativas de compilación:
-  - TSS 2.0: `tss-esapi` enlaza `libtss2` en build y en tiempo de ejecución.
-  - D-Bus: `keyring` con `sync-secret-service` enlaza `libdbus-1` vía
-    `dbus-secret-service` → `dbus` → `libdbus-sys`, que resuelve `dbus-1` con
-    `pkg-config`.
-  - Arch: `sudo pacman -S tpm2-tss dbus pkgconf`
+- Dependencias nativas de compilación (matriz completa en
+  [`docs/unlock-providers.md`](docs/unlock-providers.md#matriz-de-compilación)):
+  - Build por defecto (feature `tpm2` activa): TSS 2.0 (`tss-esapi` enlaza
+    `libtss2`) **y** D-Bus (`keyring` con `sync-secret-service` enlaza
+    `libdbus-1` vía `dbus-secret-service` → `dbus` → `libdbus-sys`, que
+    resuelve `dbus-1` con `pkg-config`).
+  - `cargo build --no-default-features`: solo D-Bus, sin `libtss2`. El
+    proveedor `tpm2` se sigue parseando y reportando, pero no existe su
+    implementación (`unlock set-tpm2` falla con `built without tpm2 support`).
+  - Arch: `sudo pacman -S tpm2-tss dbus pkgconf` (sin `tpm2-tss` si compilas
+    con `--no-default-features`).
   - Debian/Ubuntu: `sudo apt install libtss2-dev libdbus-1-dev pkg-config`
-  - Ambos enlaces son dinámicos: sin `libtss2` instalada el binario **no
-    arranca**, aunque uses `pin` o `keyring` (un feature de cargo `tpm2`
-    opcional queda como follow-up). Sin `libdbus-1` el proveedor `keyring`
-    falla en tiempo de ejecución.
+    (`libtss2-dev` no hace falta con `--no-default-features`).
+  - Los enlaces son dinámicos: `libtss2` (solo en builds con `tpm2`) y
+    `libdbus-1` tienen que estar también en el host donde corre el binario.
+    Sin `libdbus-1` el proveedor `keyring` falla en tiempo de ejecución.
 - `sqlite3` no es necesario: `rusqlite` va con la librería embebida.
 
 ## Instalación
