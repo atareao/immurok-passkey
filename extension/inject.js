@@ -3,13 +3,22 @@
  *
  * Intercepta navigator.credentials.create/get cuando llega `publicKey`,
  * serializa la peticion en base64url y la envia al content script por
- * window.postMessage. Si el host nativo falla (salvo INVALID_STATE) o no
- * responde en 60 s, delega en el metodo original del navegador.
+ * window.postMessage. Si el host nativo falla (salvo INVALID_STATE) delega en
+ * el metodo original del navegador; en create un timeout del puente no delega
+ * para no duplicar la credencial (posible persistencia con respuesta perdida).
  *
  * Este fichero NO usa APIs de extension: solo WebAuthn, DOM y postMessage.
  */
 (() => {
   "use strict";
+
+  // Una sola copia del script por documento, aunque navigator.credentials sea
+  // null al arrancar (entonces no hay contenedor donde marcar INJECTED_FLAG).
+  const SCRIPT_FLAG = Symbol.for("immurok.passkey.bridge.script");
+  if (globalThis[SCRIPT_FLAG]) {
+    return;
+  }
+  globalThis[SCRIPT_FLAG] = true;
 
   const PAGE_SOURCE = "immurok-page";
   const EXT_SOURCE = "immurok-ext";
@@ -32,22 +41,33 @@
   const ATTESTATION_PROTOTYPE = capturePrototype("AuthenticatorAttestationResponse");
   const ASSERTION_PROTOTYPE = capturePrototype("AuthenticatorAssertionResponse");
 
-  const container = navigator.credentials;
-  if (!container || container[INJECTED_FLAG]) {
-    return;
-  }
-
-  const originalCreate =
-    typeof container.create === "function" ? container.create.bind(container) : null;
-  const originalGet =
-    typeof container.get === "function" ? container.get.bind(container) : null;
-
-  if (!originalCreate && !originalGet) {
-    return;
-  }
-
   /** id de peticion -> funcion que resuelve la promesa pendiente. */
   const pending = new Map();
+
+  // Objetos `options` con una peticion en vuelo: evita que un wrapper de
+  // terceros que reenvia la misma llamada a nuestro hook cree un bucle.
+  const inFlight = new WeakSet();
+
+  // Referencias a los wrappers instalados y a todos los que hemos creado,
+  // para detectar sustituciones y no apilar hooks sobre nosotros mismos.
+  let installedCreate = null;
+  let installedGet = null;
+  const ourWrappers = new WeakSet();
+
+  function readContainer() {
+    try {
+      const credentials = navigator.credentials;
+      return credentials && typeof credentials === "object" ? credentials : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  // Si otra copia de este script ya actua en el documento, no se duplica.
+  const initialContainer = readContainer();
+  if (initialContainer && initialContainer[INJECTED_FLAG]) {
+    return;
+  }
 
   function capturePrototype(globalName) {
     try {
@@ -155,19 +175,26 @@
       debug("unsupported " + label + " list; delegating to the native authenticator");
       return null;
     }
-    const ids = [];
+    const descriptors = [];
     for (const descriptor of list) {
-      const encoded =
-        descriptor && typeof descriptor === "object" ? bytesToBase64Url(descriptor.id) : null;
-      if (!encoded) {
-        // Un descriptor no serializable hace la peticion no manejable: se
-        // delega en el navegador en vez de enviar algo distinto al host.
+      if (!descriptor || typeof descriptor !== "object") {
         debug("invalid " + label + " descriptor; delegating to the native authenticator");
         return null;
       }
-      ids.push(encoded);
+      if (descriptor.type !== undefined && descriptor.type !== "public-key") {
+        // El host solo entiende descriptores public-key: no se envia nada que
+        // vaya a rechazar y se delega en el autenticador del navegador.
+        debug("unsupported " + label + " descriptor type; delegating to the native authenticator");
+        return null;
+      }
+      const id = bytesToBase64Url(descriptor.id);
+      if (!id) {
+        debug("invalid " + label + " descriptor; delegating to the native authenticator");
+        return null;
+      }
+      descriptors.push({ type: "public-key", id });
     }
-    return ids;
+    return descriptors;
   }
 
   function buildCreateRequest(publicKey) {
@@ -255,7 +282,7 @@
       };
 
       const timer = setTimeout(() => {
-        finish(errorResponse(id, "VERIFY_TIMEOUT", "No response from the immurok bridge"));
+        finish(errorResponse(id, "BRIDGE_TIMEOUT", "No response from the immurok bridge"));
       }, REQUEST_TIMEOUT_MS);
 
       const onAbort = () => {
@@ -429,17 +456,20 @@
    * Flujo create/get
    * ------------------------------------------------------------------ */
 
-  function callOriginal(action, options) {
-    if (action === ACTION_CREATE && originalCreate) {
-      return originalCreate(options);
-    }
-    if (action === ACTION_GET && originalGet) {
-      return originalGet(options);
+  function delegate(fallback, options) {
+    if (typeof fallback === "function") {
+      return fallback(options);
     }
     return Promise.reject(new TypeError("navigator.credentials is not available"));
   }
 
-  async function handle(action, options) {
+  async function handle(action, options, fallback) {
+    // Un wrapper de terceros reenvia la misma llamada a otro de nuestros
+    // wrappers: se delega sin volver a enviar al puente.
+    if (inFlight.has(options)) {
+      return delegate(fallback, options);
+    }
+
     const publicKey = options.publicKey;
     let payload = null;
     try {
@@ -448,69 +478,185 @@
       payload = null;
     }
     if (!payload) {
-      return callOriginal(action, options);
+      return delegate(fallback, options);
     }
 
-    const response = await sendRequest(payload, options.signal);
-    if (response && response.ok === true) {
-      try {
-        return buildCredential(action, response);
-      } catch (_error) {
-        if (action === ACTION_CREATE) {
-          // El host ya persistio la credencial: un fallback crearia otra.
-          throw new DOMException(
-            "Immurok credential could not be reconstructed",
-            "UnknownError"
-          );
+    let response;
+    inFlight.add(options);
+    try {
+      response = await sendRequest(payload, options.signal);
+      if (response && response.ok === true) {
+        try {
+          return buildCredential(action, response);
+        } catch (_error) {
+          if (action === ACTION_CREATE) {
+            // El host ya persistio la credencial: un fallback crearia otra.
+            throw new DOMException(
+              "Immurok credential could not be reconstructed",
+              "UnknownError"
+            );
+          }
+          // En get el host solo incremento su contador local; no hay credencial
+          // nueva que duplicar y el fallback es seguro.
+          return delegate(fallback, options);
         }
-        // En get el host solo incremento su contador local; no hay credencial
-        // nueva que duplicar y el fallback es seguro.
-        return callOriginal(action, options);
       }
+
+      const code = response && response.error ? response.error.code : undefined;
+      if (code === "INVALID_STATE") {
+        const message =
+          (response.error && response.error.message) ||
+          "The authenticator already contains a credential for this account";
+        throw new DOMException(message, "InvalidStateError");
+      }
+      if (action === ACTION_CREATE && code === "BRIDGE_TIMEOUT") {
+        // El host pudo persistir y perderse la respuesta: un fallback crearia
+        // una segunda credencial en el autenticador del navegador.
+        throw new DOMException("No response from the immurok bridge", "NotAllowedError");
+      }
+      return delegate(fallback, options);
+    } finally {
+      // Cubre tambien el fallback encadenado: si un wrapper de terceros
+      // reenvia la misma `options` a nuestro hook, el guard de arriba corta.
+      inFlight.delete(options);
     }
+  }
 
-    const code = response && response.error ? response.error.code : undefined;
-    if (code === "INVALID_STATE") {
-      const message =
-        (response.error && response.error.message) ||
-        "The authenticator already contains a credential for this account";
-      throw new DOMException(message, "InvalidStateError");
+  /* ------------------------------------------------------------------ *
+   * Instalacion y reenganche
+   * ------------------------------------------------------------------ */
+
+  function defineHook(container, name, wrapper) {
+    try {
+      Object.defineProperty(container, name, {
+        value: wrapper,
+        writable: true,
+        enumerable: true,
+        configurable: true
+      });
+      return true;
+    } catch (_error) {
+      // Propiedad no configurable: no se puede reemplazar sin romper a nadie.
+      return false;
     }
-    return callOriginal(action, options);
   }
 
-  if (originalCreate) {
-    Object.defineProperty(container, "create", {
-      value: function create(options) {
-        if (!options || typeof options !== "object" || !options.publicKey) {
-          return originalCreate(options);
+  function markContainer(container) {
+    if (container[INJECTED_FLAG]) {
+      return;
+    }
+    try {
+      Object.defineProperty(container, INJECTED_FLAG, {
+        value: true,
+        writable: false,
+        enumerable: false,
+        configurable: true
+      });
+    } catch (_error) {
+      /* ignore */
+    }
+  }
+
+  /**
+   * (Re)instala los wrappers sobre el navigator.credentials vigente.
+   *
+   * Idempotente: si el metodo actual ya es nuestro wrapper no se apila otro.
+   * Si un tercero (p. ej. Bitwarden) lo sustituyo, su version queda capturada
+   * en el closure del wrapper como fallback de ese ciclo.
+   */
+  function install() {
+    try {
+      const container = readContainer();
+      if (!container) {
+        return;
+      }
+      const currentCreate = typeof container.create === "function" ? container.create : null;
+      const currentGet = typeof container.get === "function" ? container.get : null;
+      if (!currentCreate && !currentGet) {
+        return;
+      }
+
+      if (
+        currentCreate &&
+        currentCreate !== installedCreate &&
+        !ourWrappers.has(currentCreate)
+      ) {
+        const fallbackCreate = currentCreate.bind(container);
+        const wrapper = function create(options) {
+          if (!options || typeof options !== "object" || !options.publicKey) {
+            return delegate(fallbackCreate, options);
+          }
+          return handle(ACTION_CREATE, options, fallbackCreate);
+        };
+        ourWrappers.add(wrapper);
+        if (defineHook(container, "create", wrapper)) {
+          installedCreate = wrapper;
         }
-        return handle(ACTION_CREATE, options);
-      },
-      writable: true,
-      enumerable: true,
-      configurable: true
-    });
-  }
+      }
 
-  if (originalGet) {
-    Object.defineProperty(container, "get", {
-      value: function get(options) {
-        if (!options || typeof options !== "object" || !options.publicKey) {
-          return originalGet(options);
+      if (currentGet && currentGet !== installedGet && !ourWrappers.has(currentGet)) {
+        const fallbackGet = currentGet.bind(container);
+        const wrapper = function get(options) {
+          if (!options || typeof options !== "object" || !options.publicKey) {
+            return delegate(fallbackGet, options);
+          }
+          return handle(ACTION_GET, options, fallbackGet);
+        };
+        ourWrappers.add(wrapper);
+        if (defineHook(container, "get", wrapper)) {
+          installedGet = wrapper;
         }
-        return handle(ACTION_GET, options);
-      },
-      writable: true,
-      enumerable: true,
-      configurable: true
-    });
+      }
+
+      markContainer(container);
+    } catch (_error) {
+      // Un ciclo fallido no debe romper la pagina: el siguiente reintenta.
+    }
   }
 
-  Object.defineProperty(container, INJECTED_FLAG, {
-    value: true,
-    writable: false,
-    enumerable: false,
-    configurable: true
-  });
+  function reassert() {
+    install();
+  }
+
+  function scheduleReassert() {
+    try {
+      if (typeof queueMicrotask === "function") {
+        queueMicrotask(reassert);
+      }
+    } catch (_error) {
+      /* ignore */
+    }
+    try {
+      if (typeof setTimeout === "function") {
+        setTimeout(reassert, 0);
+        setTimeout(reassert, 250);
+        setTimeout(reassert, 2000);
+      }
+    } catch (_error) {
+      /* ignore */
+    }
+    try {
+      if (
+        typeof document !== "undefined" &&
+        document &&
+        typeof document.addEventListener === "function"
+      ) {
+        document.addEventListener("DOMContentLoaded", reassert, { once: true });
+        document.addEventListener("visibilitychange", reassert);
+      }
+    } catch (_error) {
+      /* ignore */
+    }
+    try {
+      if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+        window.addEventListener("load", reassert, { once: true });
+        window.addEventListener("focus", reassert);
+      }
+    } catch (_error) {
+      /* ignore */
+    }
+  }
+
+  install();
+  scheduleReassert();
 })();

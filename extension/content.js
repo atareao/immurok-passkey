@@ -70,8 +70,13 @@
 
   function forward(request) {
     try {
-      chrome.runtime.sendMessage(request, (response) => {
-        const lastError = chrome.runtime.lastError;
+      const msgAPI = (typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage)
+        ? browser.runtime
+        : chrome.runtime;
+      msgAPI.sendMessage(request, (response) => {
+        const lastError = (typeof browser !== "undefined" && browser.runtime && browser.runtime.lastError)
+          ? browser.runtime.lastError
+          : chrome.runtime.lastError;
         if (lastError) {
           reply(
             failure(

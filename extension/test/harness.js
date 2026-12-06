@@ -15,6 +15,11 @@
   const USER_NAME = "lorenzo";
   const USER_DISPLAY_NAME = "Lorenzo";
   const TIMEOUT_MS = 60000;
+  const DIAG_ID = "harness-diag-1";
+  const DIAG_TIMEOUT_MS = 3000;
+  // Firma del wrapper que instala inject.js: el refactor a fallback por closure
+  // dejo el hook como `handle(ACTION_CREATE, options, fallbackCreate)`.
+  const OUR_HOOK_PATTERN = /handle\(\s*ACTION_(?:CREATE|GET)/;
 
   const rpId = location.hostname;
   const origin = location.origin;
@@ -84,6 +89,10 @@
     return bytes;
   }
 
+  function nextTask() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
   function describeError(error) {
     if (error instanceof DOMException) {
       return error.name + ": " + error.message;
@@ -138,6 +147,117 @@
     metaOrigin.textContent = origin;
     metaRp.textContent = rpId;
     metaCredential.textContent = storedCredentialId() || "(ninguna)";
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Diagnostico automatico
+   * ------------------------------------------------------------------ */
+
+  let diagnosticSettled = false;
+  let diagnosticTimer = null;
+
+  function fixedBytes(seed) {
+    const bytes = new Uint8Array(32);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = (seed + index) & 0xff;
+    }
+    return bytes;
+  }
+
+  function describeHook() {
+    try {
+      const credentials = navigator.credentials;
+      if (!credentials || typeof credentials.create !== "function") {
+        return { variant: "err", text: "hook: no disponible" };
+      }
+      const source = Function.prototype.toString.call(credentials.create);
+      if (source.indexOf("[native code]") !== -1) {
+        return { variant: "warn", text: "hook: nativo (sin puente)" };
+      }
+      if (
+        source.indexOf("buildCreateRequest") !== -1 ||
+        source.indexOf("immurok") !== -1 ||
+        OUR_HOOK_PATTERN.test(source)
+      ) {
+        return { variant: "ok", text: "hook: immurok" };
+      }
+      const preview = source.replace(/\s+/g, " ").trim().slice(0, 60);
+      return { variant: "err", text: "hook: otro (p. ej. Bitwarden) — " + preview };
+    } catch (error) {
+      return { variant: "err", text: "hook: no disponible (" + describeError(error) + ")" };
+    }
+  }
+
+  function reportHookStatus() {
+    const status = describeHook();
+    appendLine(status.text, status.variant);
+  }
+
+  function settleDiagnostic(variant, text) {
+    if (diagnosticSettled) {
+      return;
+    }
+    diagnosticSettled = true;
+    if (diagnosticTimer !== null) {
+      clearTimeout(diagnosticTimer);
+      diagnosticTimer = null;
+    }
+    appendLine(text, variant);
+  }
+
+  function runDiagnostic() {
+    try {
+      if (diagnosticSettled) {
+        return;
+      }
+      diagnosticTimer = setTimeout(() => {
+        settleDiagnostic("err", "diagnostico: sin respuesta del content script en 3 s");
+      }, DIAG_TIMEOUT_MS);
+      window.postMessage(
+        {
+          source: "immurok-page",
+          payload: {
+            id: DIAG_ID,
+            action: "get",
+            origin: origin,
+            rpId: rpId,
+            challenge: bytesToBase64Url(fixedBytes(0)),
+            allowCredentials: [{ type: "public-key", id: bytesToBase64Url(fixedBytes(64)) }]
+          }
+        },
+        origin
+      );
+    } catch (error) {
+      settleDiagnostic(
+        "err",
+        "diagnostico: no se pudo sondear el content script (" + describeError(error) + ")"
+      );
+    }
+  }
+
+  function handleDiagnosticResponse(payload) {
+    if (!payload || payload.id !== DIAG_ID) {
+      return false;
+    }
+    if (diagnosticSettled) {
+      return true;
+    }
+    if (payload.ok === true) {
+      settleDiagnostic("warn", "diagnostico: content script OK, host responde OK (inesperado)");
+      return true;
+    }
+    const error = payload.error && typeof payload.error === "object" ? payload.error : null;
+    const code = error && typeof error.code === "string" ? error.code : "desconocido";
+    if (code === "NOT_ALLOWED") {
+      settleDiagnostic("ok", "diagnostico: content script OK, host responde NOT_ALLOWED");
+    } else {
+      let text = "diagnostico: content script OK, host responde " + code;
+      if (error && typeof error.message === "string" && error.message) {
+        text += " (" + error.message + ")";
+      }
+      settleDiagnostic("warn", text);
+    }
+    return true;
   }
 
   function setBusy(busy) {
@@ -258,6 +378,7 @@
           excludeCredentials
         }
       });
+      await nextTask();
       const summary = reportBridge(since);
       appendLine("  OK: credencial creada", "ok");
       summarizeCredential(credential, challengeB64);
@@ -267,6 +388,7 @@
         appendLine("  aviso: la credencial no vino del puente", "warn");
       }
     } catch (error) {
+      await nextTask();
       reportBridge(since);
       appendLine("  ERROR: " + describeError(error), "err");
     } finally {
@@ -299,11 +421,13 @@
           timeout: TIMEOUT_MS
         }
       });
+      await nextTask();
       reportBridge(since);
       appendLine("  OK: asercion recibida", "ok");
       summarizeCredential(credential, challengeB64);
       storeCredentialId(bytesToBase64Url(credential.rawId));
     } catch (error) {
+      await nextTask();
       reportBridge(since);
       appendLine("  ERROR: " + describeError(error), "err");
     } finally {
@@ -328,6 +452,9 @@
       if (!data || typeof data !== "object" || data.source !== "immurok-ext") {
         return;
       }
+      if (handleDiagnosticResponse(data.payload)) {
+        return;
+      }
       bridgeEvents.push(data.payload);
     },
     false
@@ -340,6 +467,7 @@
     appendLine("log limpiado", "muted");
   });
 
+  reportHookStatus();
   renderMeta();
   if (rpId === "[::1]") {
     appendLine(
@@ -358,4 +486,5 @@
     appendLine("aviso: WebAuthn requiere contexto seguro (https o localhost)", "warn");
   }
   appendLine("harness listo — pulsa Registrar para empezar", "muted");
+  setTimeout(runDiagnostic, 100);
 })();

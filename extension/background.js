@@ -31,15 +31,23 @@ function isValidRequest(message) {
   );
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+const msgListener = (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage)
+  ? browser.runtime.onMessage
+  : chrome.runtime.onMessage;
+msgListener.addListener((message, _sender, sendResponse) => {
   if (!isValidRequest(message)) {
     sendResponse(failure(message && message.id, "INVALID_REQUEST", "Unsupported bridge request"));
     return false;
   }
 
+  const nativeAPI = (typeof browser !== "undefined" && browser.runtime && browser.runtime.sendNativeMessage)
+    ? browser.runtime
+    : chrome.runtime;
   try {
-    chrome.runtime.sendNativeMessage(NATIVE_HOST, message, (response) => {
-      const lastError = chrome.runtime.lastError;
+    nativeAPI.sendNativeMessage(NATIVE_HOST, message, (response) => {
+        const lastError = (typeof browser !== "undefined" && browser.runtime && browser.runtime.lastError)
+        ? browser.runtime.lastError
+        : chrome.runtime.lastError;
       if (lastError) {
         sendResponse(
           failure(
