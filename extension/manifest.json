@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "immurok Passkey Bridge",
+  "version": "0.1.0",
+  "description": "Puente WebAuthn/Passkey hacia el autenticador biometrico immurok mediante Native Messaging.",
+  "minimum_chrome_version": "121",
+  "permissions": ["nativeMessaging"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["inject.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["content.js"],
+      "world": "ISOLATED",
+      "run_at": "document_start"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "immurok-passkey@atareao.es",
+      "strict_min_version": "128.0"
+    }
+  }
+}

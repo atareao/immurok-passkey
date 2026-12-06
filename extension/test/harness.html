@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>immurok Passkey Bridge — harness</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1b1b1f;
+        --bg: #f7f7fa;
+        --muted: #5b5b66;
+        --card: #ffffff;
+        --border: #d8d8e0;
+        --ok: #1d7a3d;
+        --warn: #8a5a00;
+        --err: #a12121;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #ececf2;
+          --bg: #15151a;
+          --muted: #a3a3b2;
+          --card: #1e1e25;
+          --border: #34343f;
+          --ok: #6ee7a0;
+          --warn: #f0c36a;
+          --err: #ff8f8f;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 24px;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+      }
+      main { max-width: 900px; margin: 0 auto; display: grid; gap: 18px; }
+      h1 { font-size: 1.4rem; margin: 0; }
+      p.hint { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.5; }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px;
+      }
+      .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      button {
+        font: inherit;
+        padding: 10px 16px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--fg);
+        cursor: pointer;
+      }
+      button.primary { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+      button:disabled { opacity: 0.55; cursor: not-allowed; }
+      label.check { display: inline-flex; gap: 8px; align-items: center; font-size: 0.9rem; }
+      dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 0.85rem; margin: 12px 0 0; }
+      dl.meta dt { color: var(--muted); }
+      dl.meta dd { margin: 0; overflow-wrap: anywhere; }
+      #log {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 55vh;
+        overflow-y: auto;
+        margin: 0;
+      }
+      #log .line { display: block; }
+      #log .ok { color: var(--ok); }
+      #log .warn { color: var(--warn); }
+      #log .err { color: var(--err); }
+      #log .muted { color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>immurok Passkey Bridge — harness</h1>
+      <p class="hint">
+        Sirve la carpeta <code>extension/</code> con <code>python3 -m http.server</code> y abre
+        <code>http://localhost:8000/test/harness.html</code> (o <code>http://127.0.0.1:8000/…</code>;
+        <code>[::1]</code> no esta soportado porque los match patterns de Chrome no aceptan IPv6 entre
+        corchetes). La extension debe estar cargada como desempaquetada y el host nativo instalado con
+        <code>allowed_rp_ids = ["localhost"]</code> (o el host local que uses).
+        Cada llamada muestra si la credencial vino del puente o del autenticador nativo (fallback).
+      </p>
+
+      <section class="card">
+        <div class="actions">
+          <button id="register" class="primary" type="button">Registrar</button>
+          <button id="authenticate" type="button">Autenticar</button>
+          <button id="clear" type="button">Limpiar log</button>
+          <label class="check">
+            <input id="exclude" type="checkbox" />
+            Excluir credencial guardada (prueba INVALID_STATE)
+          </label>
+        </div>
+        <dl class="meta">
+          <dt>origin</dt>
+          <dd id="meta-origin">—</dd>
+          <dt>rp.id</dt>
+          <dd id="meta-rp">—</dd>
+          <dt>credencial guardada</dt>
+          <dd id="meta-credential">—</dd>
+        </dl>
+      </section>
+
+      <section class="card">
+        <pre id="log" aria-live="polite"></pre>
+      </section>
+    </main>
+    <script src="harness.js" defer></script>
+  </body>
+</html>

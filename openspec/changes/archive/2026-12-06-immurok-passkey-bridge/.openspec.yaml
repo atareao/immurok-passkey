@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-05
+goal: Login/registro sin contraseña en Pocket ID desde Linux con huella immurok,
+  sin HID
