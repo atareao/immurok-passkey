@@ -27,17 +27,24 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params, params_from_iter,
+};
 use tracing::debug;
 
 use crate::crypto::age_wrapper::{
-    AgeEncryptor, Argon2Params, BLOB_VERSION, EncryptedBlob, RotationSet, SALT_LEN, generate_salt,
+    AgeEncryptor, Argon2Params, BLOB_VERSION, EncryptedBlob, MasterKey, RotationSet, SALT_LEN,
+    generate_salt,
 };
+use crate::crypto::keyring_provider::{KeyringProvider, SecretServiceStore, SecretStore};
+use crate::crypto::provider::UnlockProvider;
+use crate::crypto::tpm_provider::{TpmBackend, TpmProvider, TssBackend};
 use crate::error::Error;
 
 /// Directory name under the XDG data home.
@@ -54,6 +61,8 @@ const CONFIG_SCHEMA_VERSION: &str = "schema_version";
 const CONFIG_KDF_SALT: &str = "kdf_salt";
 /// `storage_config` key holding the base64 canary ciphertext.
 const CONFIG_CANARY: &str = "canary";
+/// `storage_config` key holding the active [`UnlockProvider`], e.g. `pin`.
+const CONFIG_PROVIDER: &str = "provider";
 
 /// Schema version of a cleartext database (Fase 1).
 const SCHEMA_VERSION_CLEAR: u32 = 1;
@@ -235,21 +244,26 @@ pub struct MigrationReport {
     pub already_v2: bool,
 }
 
-/// A per-request PIN session.
+/// A per-request unlock session.
 ///
-/// The host receives the PIN with every request, so the master key is derived
-/// once per request, validated against the canary and dropped with the session
-/// when the request ends. The store keeps no key of its own when it was opened
-/// through [`CredentialStore::open`].
-pub struct PinSession {
+/// The host receives the PIN (or, with the `keyring`/`tpm2` providers, reads the
+/// master key from the provider) with every request, so a session is resolved
+/// once per request, validated against the canary and dropped when the request
+/// ends. The store keeps no key of its own when it was opened through
+/// [`CredentialStore::open`].
+pub struct UnlockSession {
     encryptor: AgeEncryptor,
 }
 
-impl std::fmt::Debug for PinSession {
+impl std::fmt::Debug for UnlockSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PinSession([REDACTED])")
+        f.write_str("UnlockSession([REDACTED])")
     }
 }
+
+/// Historical name of [`UnlockSession`], from when the PIN was the only
+/// provider. Kept so existing call sites keep compiling.
+pub type PinSession = UnlockSession;
 
 /// Row rendered by the `list` command (no private key material).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +374,30 @@ fn decrypt_key(encryptor: &AgeEncryptor, ciphertext: &[u8]) -> Result<Vec<u8>, E
     })
 }
 
+/// Reads and base64-decodes the canary ciphertext from `storage_config`.
+fn read_canary_ciphertext(conn: &Connection) -> Result<Vec<u8>, Error> {
+    let encoded: String = conn
+        .query_row(
+            "SELECT value FROM storage_config WHERE key = ?1",
+            params![CONFIG_CANARY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| Error::StorageError(format!("read canary: {err}")))?
+        .ok_or_else(|| Error::StorageError("encrypted database has no canary".to_owned()))?;
+    BASE64
+        .decode(encoded.as_bytes())
+        .map_err(|err| Error::StorageError(format!("decode canary: {err}")))
+}
+
+/// Whether `encryptor` decrypts the canary into the expected plaintext.
+///
+/// A wrong key and a tampered canary are indistinguishable here on purpose:
+/// the caller decides whether that means `INVALID_PIN` or `UNLOCK_UNAVAILABLE`.
+fn canary_matches(encryptor: &AgeEncryptor, ciphertext: &[u8]) -> bool {
+    decrypt_key(encryptor, ciphertext).is_ok_and(|plaintext| plaintext == CANARY_PLAINTEXT)
+}
+
 /// Derives an age encryptor from a PIN and the store-wide salt.
 fn derive_encryptor(pin: &str, salt: [u8; SALT_LEN]) -> Result<AgeEncryptor, Error> {
     derive_encryptor_with_params(pin, salt, &Argon2Params::default())
@@ -461,6 +499,15 @@ const LOCKED: &str =
 pub struct CredentialStore {
     conn: Connection,
     encryptor: Option<AgeEncryptor>,
+    /// Path the database was opened from; the `keyring` account is derived
+    /// from it. `None` for in-memory stores.
+    db_path: Option<PathBuf>,
+    /// Injected Secret Service backend (tests, headless hosts). When absent the
+    /// store falls back to the desktop `SecretServiceStore` on demand.
+    keyring: Option<KeyringProvider>,
+    /// Injected TPM backend (tests, headless hosts). When absent the store
+    /// falls back to the real `tss-esapi` backend on demand.
+    tpm: Option<TpmProvider>,
 }
 
 impl std::fmt::Debug for CredentialStore {
@@ -501,7 +548,93 @@ impl CredentialStore {
             Error::StorageError(format!("open database `{}`: {err}", path.display()))
         })?;
         set_mode(path, 0o600)?;
-        Self::from_connection(conn)
+        let mut store = Self::from_connection(conn)?;
+        store.db_path = Some(path.to_path_buf());
+        Ok(store)
+    }
+
+    /// Opens (or creates) the database at `path` with an explicit Secret Service
+    /// backend.
+    ///
+    /// Production uses the desktop [`SecretServiceStore`]; tests (and headless
+    /// deployments without a D-Bus session) inject their own [`SecretStore`].
+    /// The keyring account is still derived from `path`, so the injected
+    /// backend sees exactly the entries a real one would.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open`].
+    pub fn open_with_secret_store(
+        path: &Path,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Result<Self, Error> {
+        Self::open_with_backends(path, Some(secrets), None)
+    }
+
+    /// Opens an existing database for metadata reads without applying the
+    /// schema.
+    ///
+    /// [`Self::open`] runs [`ensure_schema`], which adds the v2 columns and
+    /// indexes and therefore *modifies* a legacy database. `unlock provider` is
+    /// specified as read-only, so it opens the file with `SQLITE_OPEN_READ_ONLY`
+    /// and skips the schema step: it can read `schema_version` and `provider`
+    /// and nothing else. The file is never created.
+    ///
+    /// `pin status` still goes through [`Self::open`] and shares the same
+    /// pre-existing debt (it may touch a v1 store); fixing that is out of scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] when the file does not exist or cannot be
+    /// opened read-only.
+    pub fn open_read_only(path: &Path) -> Result<Self, Error> {
+        if !path.is_file() {
+            return Err(Error::StorageError(format!(
+                "no credential store ({})",
+                path.display()
+            )));
+        }
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
+                Error::StorageError(format!("open database `{}`: {err}", path.display()))
+            })?;
+        let mut store = Self::from_connection_without_schema(conn)?;
+        store.db_path = Some(path.to_path_buf());
+        Ok(store)
+    }
+
+    /// Opens (or creates) the database at `path` with explicit provider
+    /// backends.
+    ///
+    /// Production uses the real [`SecretServiceStore`] and [`TssBackend`];
+    /// tests and headless hosts inject their own. A `None` backend falls back
+    /// to the production one on demand, exactly as if it had not been given.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open`].
+    pub fn open_with_backends(
+        path: &Path,
+        secrets: Option<Arc<dyn SecretStore>>,
+        tpm: Option<Arc<dyn TpmBackend>>,
+    ) -> Result<Self, Error> {
+        let mut store = Self::open(path)?;
+        store.keyring = secrets.map(|secrets| KeyringProvider::for_database(secrets, path));
+        store.tpm = tpm.map(|backend| TpmProvider::for_database(backend, path));
+        Ok(store)
+    }
+
+    /// Opens (or creates) the database at `path` with an explicit TPM backend.
+    ///
+    /// Production uses the real [`TssBackend`]; tests inject a software double.
+    /// The sealed blob path is still derived from `path`, so the injected
+    /// backend writes exactly where a real one would.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open`].
+    pub fn open_with_tpm_backend(path: &Path, backend: Arc<dyn TpmBackend>) -> Result<Self, Error> {
+        Self::open_with_backends(path, None, Some(backend))
     }
 
     /// Opens an ephemeral in-memory database for tests.
@@ -517,18 +650,35 @@ impl CredentialStore {
 
     /// Opens the database at the default user location.
     ///
+    /// In debug builds the Secret Service backend can be replaced by a file with
+    /// `IMMUROK_PASSKEY_KEYRING_MOCK_FILE` (see the `test_support` module in
+    /// `crypto::keyring_provider`), which is how the `unlock` commands are
+    /// exercised end to end without a running keyring daemon. The hook is
+    /// compiled out of release builds.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::StorageError`] when the path cannot be resolved or the
     /// database cannot be opened.
     pub fn open_default() -> Result<Self, Error> {
-        Self::open(&default_db_path()?)
+        let path = default_db_path()?;
+        let store = Self::open(&path)?;
+        // Debug builds let a test point the keyring at a plain file.
+        #[cfg(debug_assertions)]
+        let mut store = store;
+        #[cfg(debug_assertions)]
+        if let Some(file_store) =
+            crate::crypto::keyring_provider::test_support::FileSecretStore::from_env()
+        {
+            store.keyring = Some(KeyringProvider::for_database(Arc::new(file_store), &path));
+        }
+        Ok(store)
     }
 
     /// Opens an encrypted database, deriving and caching the master key.
     ///
-    /// Convenience for the CLI and the tests. The host derives a fresh
-    /// [`PinSession`] per request with [`Self::unlock`] instead.
+    /// Convenience for the CLI and the tests. The host resolves a fresh
+    /// [`UnlockSession`] per request with [`Self::unlock`] instead.
     ///
     /// # Errors
     ///
@@ -541,7 +691,7 @@ impl CredentialStore {
         Ok(store)
     }
 
-    /// Derives a per-request [`PinSession`] from `pin`.
+    /// Derives a per-request [`UnlockSession`] from `pin`.
     ///
     /// The PIN is stretched with Argon2id using the store-wide salt and
     /// validated against the canary blob, so no credential is decrypted to tell
@@ -551,24 +701,161 @@ impl CredentialStore {
     ///
     /// Returns [`Error::InvalidPin`] for a wrong or empty PIN and
     /// [`Error::StorageError`] when the database is cleartext (v1) or damaged.
-    pub fn unlock(&self, pin: &str) -> Result<PinSession, Error> {
+    pub fn unlock(&self, pin: &str) -> Result<UnlockSession, Error> {
         let salt = self
             .kdf_salt()?
             .ok_or_else(|| Error::StorageError(NOT_ENCRYPTED.to_owned()))?;
-        let encoded = self
-            .config_get(CONFIG_CANARY)?
-            .ok_or_else(|| Error::StorageError("encrypted database has no canary".to_owned()))?;
-        let ciphertext = BASE64
-            .decode(encoded.as_bytes())
-            .map_err(|err| Error::StorageError(format!("decode canary: {err}")))?;
-
         let encryptor = derive_encryptor(pin, salt)?;
         // A wrong PIN (or a damaged canary) must not surface an age error.
-        let plaintext = decrypt_key(&encryptor, &ciphertext).map_err(|_| Error::InvalidPin)?;
-        if plaintext != CANARY_PLAINTEXT {
+        if !canary_matches(&encryptor, &read_canary_ciphertext(&self.conn)?) {
             return Err(Error::InvalidPin);
         }
-        Ok(PinSession { encryptor })
+        Ok(UnlockSession { encryptor })
+    }
+
+    /// Builds and caches a session from a raw 32-byte master key.
+    ///
+    /// This is how a provider that is *not* the PIN (`keyring`, `tpm2`) turns
+    /// its custodied key into a session, and how the CLI keeps the store
+    /// unlocked across a `rekey`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] when the database is cleartext (v1) or
+    /// damaged and [`Error::UnlockUnavailable`] when the key does not decrypt
+    /// the canary: an unusable provider key must never degrade to another one.
+    pub fn adopt_session(&mut self, key: MasterKey) -> Result<(), Error> {
+        let session = self.session_from_master(key)?;
+        self.encryptor = Some(session.encryptor);
+        Ok(())
+    }
+
+    /// Validates a raw 32-byte master key against the canary, without caching it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::adopt_session`].
+    fn session_from_master(&self, key: MasterKey) -> Result<UnlockSession, Error> {
+        let salt = self
+            .kdf_salt()?
+            .ok_or_else(|| Error::StorageError(NOT_ENCRYPTED.to_owned()))?;
+        let encryptor = AgeEncryptor::from_master_key_with_salt(key, salt)?;
+        if !canary_matches(&encryptor, &read_canary_ciphertext(&self.conn)?) {
+            return Err(Error::UnlockUnavailable(
+                "the provider key does not decrypt this store".to_owned(),
+            ));
+        }
+        Ok(UnlockSession { encryptor })
+    }
+
+    /// Handle to the Secret Service entry that belongs to this store.
+    ///
+    /// Uses the injected backend when there is one ([`Self::open_with_secret_store`])
+    /// and the desktop Secret Service otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] for an in-memory store, which has no
+    /// account: the account is derived from the database path.
+    pub fn keyring_provider(&self) -> Result<KeyringProvider, Error> {
+        if let Some(provider) = &self.keyring {
+            return Ok(provider.clone());
+        }
+        let path = self.db_path.as_deref().ok_or_else(|| {
+            Error::StorageError(
+                "the keyring account needs on-disk database path; in-memory stores have none"
+                    .to_owned(),
+            )
+        })?;
+        Ok(KeyringProvider::for_database(
+            Arc::new(SecretServiceStore::new()),
+            path,
+        ))
+    }
+
+    /// Handle to the sealed blob that belongs to this store.
+    ///
+    /// Uses the injected backend when there is one
+    /// ([`Self::open_with_tpm_backend`]) and the kernel TPM resource manager
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] for an in-memory store, whose sealed
+    /// blob path is derived from the database path and therefore has none.
+    pub fn tpm_provider(&self) -> Result<TpmProvider, Error> {
+        if let Some(provider) = &self.tpm {
+            return Ok(provider.clone());
+        }
+        let path = self.db_path.as_deref().ok_or_else(|| {
+            Error::StorageError(
+                "the sealed TPM blob needs an on-disk database path; in-memory stores have none"
+                    .to_owned(),
+            )
+        })?;
+        Ok(TpmProvider::for_database(Arc::new(TssBackend::new()), path))
+    }
+
+    /// Resolves the session the active unlock provider demands, without caching it.
+    ///
+    /// - v1 (cleartext): `Ok(None)`, no key involved (Phase 1 compatibility).
+    /// - `pin`: the request's `pin` is required and validated (`INVALID_PIN`).
+    /// - `keyring`: the key comes from the Secret Service; a `pin` is ignored.
+    ///   A missing or unreachable entry is [`Error::UnlockUnavailable`].
+    /// - `tpm2`: the key is unsealed from `<db_dir>/master.key.tpm`; a `pin` is
+    ///   ignored. A missing blob, another machine's blob or an unreachable TPM
+    ///   is [`Error::UnlockUnavailable`].
+    ///
+    /// # Errors
+    ///
+    /// See the per-provider behaviour above; an unknown provider value is an
+    /// [`Error::StorageError`].
+    pub fn resolve_session(&self, pin: Option<&str>) -> Result<Option<UnlockSession>, Error> {
+        if !self.is_encrypted()? {
+            return Ok(None);
+        }
+        match self.provider()? {
+            UnlockProvider::Pin => {
+                let pin = pin.ok_or(Error::InvalidPin)?;
+                self.unlock(pin).map(Some)
+            }
+            UnlockProvider::Keyring => {
+                let key = self.keyring_provider()?.load()?;
+                self.session_from_master(key).map(Some)
+            }
+            UnlockProvider::Tpm2 => {
+                let key = self.tpm_provider()?.load()?;
+                self.session_from_master(key).map(Some)
+            }
+        }
+    }
+
+    /// Resolves the provider session and caches it on the store.
+    ///
+    /// Convenience for the CLI, which needs one unlocked store across several
+    /// steps (unlock with the current provider, then [`Self::rekey`]).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::resolve_session`].
+    pub fn unlock_with_provider(&mut self, pin: Option<&str>) -> Result<(), Error> {
+        if let Some(session) = self.resolve_session(pin)? {
+            self.encryptor = Some(session.encryptor);
+        }
+        Ok(())
+    }
+
+    /// The store-wide Argon2 salt, or an actionable "not encrypted" error.
+    ///
+    /// Needed by the CLI to derive a PIN-based master key before [`Self::rekey`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] when the database is cleartext (v1) or
+    /// when `kdf_salt` cannot be read.
+    pub fn required_salt(&self) -> Result<[u8; SALT_LEN], Error> {
+        self.kdf_salt()?
+            .ok_or_else(|| Error::StorageError(NOT_ENCRYPTED.to_owned()))
     }
 
     /// Encrypts every cleartext private key in place (v1 -> v2).
@@ -692,6 +979,9 @@ impl CredentialStore {
             CONFIG_CANARY,
             &BASE64.encode(&canary.ciphertext),
         )?;
+        // Fresh migrations always start with the PIN provider; switching it is
+        // an explicit `unlock set-*` operation.
+        set_config(&transaction, CONFIG_PROVIDER, UnlockProvider::Pin.as_str())?;
 
         transaction
             .commit()
@@ -708,11 +998,108 @@ impl CredentialStore {
 
     /// Rotates the PIN that protects the store.
     ///
+    /// Re-encrypts the canary and every credential with `key` and records
+    /// `provider` as the new unlock provider.
+    ///
+    /// The store must already be unlocked with the current provider
+    /// ([`Self::open_encrypted`], [`Self::adopt_session`] or
+    /// [`Self::unlock_with_provider`]): that session supplies the *old* key, so
+    /// an unauthenticated caller can never rewrite the store.
+    ///
+    /// The caller also owns the coherence between `key` and `provider`.
+    /// [`UnlockProvider::Pin`] expects a key **derived from a PIN** with this
+    /// store's `kdf_salt` (for example via
+    /// [`AgeEncryptor::derive_master_key`]), not a raw random key: the PIN
+    /// provider re-derives the same bytes from the PIN on every unlock, so a
+    /// random key recorded as `pin` would leave the store unopenable. The
+    /// `keyring` and `tpm2` providers expect the 32 CSPRNG bytes their backend
+    /// custodies. This method cannot check that coherence; the CLI call sites
+    /// are responsible for it.
+    ///
+    /// Everything happens inside a single `IMMEDIATE` transaction: the blobs,
+    /// the canary and `storage_config.provider` either all change or none does.
+    /// The new key is adopted only after the commit, so a failure always leaves
+    /// the store usable with the previous provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] when the database is cleartext (v1), when
+    /// the store is locked or when the transaction fails,
+    /// [`Error::DecryptionFailed`] if the current key cannot decrypt a blob, and
+    /// [`Error::CryptoError`] when the new key cannot encrypt.
+    pub fn rekey(&mut self, key: &MasterKey, provider: UnlockProvider) -> Result<usize, Error> {
+        let salt = self
+            .kdf_salt()?
+            .ok_or_else(|| Error::StorageError(NOT_ENCRYPTED.to_owned()))?;
+        let new_encryptor =
+            AgeEncryptor::from_master_key_with_salt(MasterKey::new(*key.as_bytes()), salt)?;
+
+        let old_encryptor = self
+            .encryptor
+            .as_ref()
+            .ok_or_else(|| Error::StorageError(LOCKED.to_owned()))?;
+
+        let rekeyed = {
+            let transaction = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| Error::StorageError(format!("begin rekey transaction: {err}")))?;
+
+            let (credential_ids, mut blobs) = read_encrypted_blobs(&transaction)?;
+            let mut canary = EncryptedBlob {
+                ciphertext: read_canary_ciphertext(&transaction)?,
+                version: BLOB_VERSION,
+            };
+            old_encryptor.reencrypt_to(
+                &new_encryptor,
+                RotationSet {
+                    canary: &mut canary,
+                    credentials: &mut blobs,
+                },
+            )?;
+
+            {
+                let mut update = transaction
+                    .prepare("UPDATE credentials SET encrypted_blob = ?1 WHERE credential_id = ?2")
+                    .map_err(|err| Error::StorageError(format!("prepare rekey update: {err}")))?;
+                for (credential_id, blob) in credential_ids.iter().zip(&blobs) {
+                    update
+                        .execute(params![blob.ciphertext, credential_id])
+                        .map_err(|err| {
+                            Error::StorageError(format!("re-encrypt credential ciphertext: {err}"))
+                        })?;
+                }
+            }
+            set_config(
+                &transaction,
+                CONFIG_CANARY,
+                &BASE64.encode(&canary.ciphertext),
+            )?;
+            set_config(&transaction, CONFIG_PROVIDER, provider.as_str())?;
+
+            transaction
+                .commit()
+                .map_err(|err| Error::StorageError(format!("commit rekey: {err}")))?;
+            blobs.len()
+        };
+
+        // Never adopt a key whose blobs are not on disk yet.
+        self.encryptor = Some(new_encryptor);
+        debug!(credentials = rekeyed, provider = %provider, "credentials database rekeyed");
+        Ok(rekeyed)
+    }
+
+    /// Rotates the PIN that protects the store.
+    ///
+    /// Only the `pin` provider has a PIN: with `keyring` or `tpm2` this fails
+    /// with [`Error::InvalidRequest`] naming the real provider, before anything
+    /// is derived or written.
+    ///
     /// The `old_pin` is validated against the canary before anything is
     /// rewritten. Then the canary and every encrypted credential are re-sealed
-    /// with `new_pin` inside a single immediate transaction: either all of them
-    /// change or none does. The salt never changes, so the new key is derived
-    /// with the very salt persisted in `storage_config`.
+    /// with `new_pin` through [`Self::rekey`], in the same single immediate
+    /// transaction. The salt never changes, so the new key is derived with the
+    /// very salt persisted in `storage_config`.
     ///
     /// The store only adopts the rotated key when it was already unlocked; a
     /// locked store stays locked and the next request derives the new key from
@@ -721,6 +1108,7 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Returns [`Error::InvalidPin`] for an empty new PIN or a wrong old PIN,
+    /// [`Error::InvalidRequest`] when the provider is not `pin`,
     /// [`Error::DecryptionFailed`] if a credential cannot be decrypted with the
     /// old key, [`Error::StorageError`] when the database is not encrypted or
     /// the transaction fails (nothing is changed in that case), and
@@ -735,80 +1123,52 @@ impl CredentialStore {
             return Err(Error::InvalidPin);
         }
 
+        let provider = self.provider()?;
+        if provider != UnlockProvider::Pin {
+            return Err(Error::InvalidRequest(format!(
+                "credentials database is unlocked by the `{provider}` provider; \
+                 PIN rotation only applies to the `pin` provider"
+            )));
+        }
+
         let salt = self
             .kdf_salt()?
             .ok_or_else(|| Error::StorageError(NOT_ENCRYPTED.to_owned()))?;
-        let encoded = self
-            .config_get(CONFIG_CANARY)?
-            .ok_or_else(|| Error::StorageError("encrypted database has no canary".to_owned()))?;
-        let canary_ciphertext = BASE64
-            .decode(encoded.as_bytes())
-            .map_err(|err| Error::StorageError(format!("decode canary: {err}")))?;
-
         // Validate the old PIN against the canary before any row is rewritten.
         let old_encryptor = derive_encryptor_with_params(old_pin, salt, params)?;
-        let canary_plaintext =
-            decrypt_key(&old_encryptor, &canary_ciphertext).map_err(|_| Error::InvalidPin)?;
-        if canary_plaintext != CANARY_PLAINTEXT {
+        if !canary_matches(&old_encryptor, &read_canary_ciphertext(&self.conn)?) {
             return Err(Error::InvalidPin);
         }
+        let new_master = AgeEncryptor::derive_master_key(new_pin, &salt, params)?;
 
-        let transaction = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| Error::StorageError(format!("begin PIN rotation: {err}")))?;
-
-        let (credential_ids, mut blobs) = read_encrypted_blobs(&transaction)?;
-        let mut canary = EncryptedBlob {
-            ciphertext: canary_ciphertext,
-            version: BLOB_VERSION,
-        };
-
-        // Re-seal everything in memory first; `rotate_pin` appends nothing to
-        // the database, it only returns the encryptor bound to the new PIN.
-        let new_encryptor = old_encryptor.rotate_pin(
-            old_pin,
-            new_pin,
-            params,
-            RotationSet {
-                canary: &mut canary,
-                credentials: &mut blobs,
-            },
-        )?;
-
-        {
-            let mut update = transaction
-                .prepare("UPDATE credentials SET encrypted_blob = ?1 WHERE credential_id = ?2")
-                .map_err(|err| {
-                    Error::StorageError(format!("prepare PIN rotation update: {err}"))
-                })?;
-            for (credential_id, blob) in credential_ids.iter().zip(&blobs) {
-                update
-                    .execute(params![blob.ciphertext, credential_id])
-                    .map_err(|err| {
-                        Error::StorageError(format!("rotate credential ciphertext: {err}"))
-                    })?;
-            }
+        // `rekey` needs the old key cached for the duration of the call only.
+        let was_unlocked = self.encryptor.is_some();
+        self.encryptor = Some(old_encryptor);
+        let rotated = self.rekey(&new_master, UnlockProvider::Pin);
+        if !was_unlocked {
+            self.encryptor = None;
         }
-        set_config(
-            &transaction,
-            CONFIG_CANARY,
-            &BASE64.encode(&canary.ciphertext),
-        )?;
+        rotated.map(|_| ())
+    }
 
-        transaction
-            .commit()
-            .map_err(|err| Error::StorageError(format!("commit PIN rotation: {err}")))?;
-
-        // Never adopt a key whose blobs are not on disk yet.
-        if self.encryptor.is_some() {
-            self.encryptor = Some(new_encryptor);
+    /// The unlock provider recorded in `storage_config`.
+    ///
+    /// Defaults to [`UnlockProvider::Pin`]: a cleartext (v1) database has no
+    /// key source of its own and a Phase 2 database was always PIN protected.
+    /// An unknown value is a hard [`Error::StorageError`], never a fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] when `storage_config` cannot be read or
+    /// when `provider` holds an unsupported value.
+    pub fn provider(&self) -> Result<UnlockProvider, Error> {
+        if !self.is_encrypted()? {
+            return Ok(UnlockProvider::Pin);
         }
-        debug!(
-            credentials = blobs.len(),
-            "credentials database PIN rotated"
-        );
-        Ok(())
+        match self.config_get(CONFIG_PROVIDER)? {
+            None => Ok(UnlockProvider::Pin),
+            Some(raw) => raw.parse::<UnlockProvider>(),
+        }
     }
 
     /// Current schema version of the database.
@@ -1323,12 +1683,21 @@ impl CredentialStore {
     }
 
     fn from_connection(conn: Connection) -> Result<Self, Error> {
+        let store = Self::from_connection_without_schema(conn)?;
+        ensure_schema(&store.conn)?;
+        Ok(store)
+    }
+
+    /// Wraps a connection without applying the schema (read-only opens).
+    fn from_connection_without_schema(conn: Connection) -> Result<Self, Error> {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|err| Error::StorageError(format!("set busy timeout: {err}")))?;
-        ensure_schema(&conn)?;
         Ok(Self {
             conn,
             encryptor: None,
+            db_path: None,
+            keyring: None,
+            tpm: None,
         })
     }
 

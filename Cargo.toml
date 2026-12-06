@@ -22,6 +22,10 @@ ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 hex = "0.4"
+keyring = { version = "3", default-features = false, features = [
+    "sync-secret-service",
+    "crypto-rust",
+] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rpassword = "7"
@@ -34,6 +38,7 @@ tokio = { version = "1", features = ["net", "io-util", "time", "macros", "rt"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tss-esapi = "7.7.0"
 url = "2"
 zeroize = { version = "1", features = ["derive"] }
 
@@ -58,8 +63,40 @@ name = "storage_pin_rotation"
 path = "tests/storage/pin_rotation.rs"
 
 [[test]]
+name = "storage_provider"
+path = "tests/storage/provider.rs"
+
+[[test]]
+name = "storage_rekey"
+path = "tests/storage/rekey.rs"
+
+[[test]]
 name = "cli_pin"
 path = "tests/cli_pin.rs"
+
+[[test]]
+name = "cli_unlock"
+path = "tests/cli_unlock.rs"
+
+[[test]]
+name = "keyring_provider"
+path = "tests/keyring_provider.rs"
+
+[[test]]
+name = "tpm_provider"
+path = "tests/tpm_provider.rs"
+
+[[test]]
+name = "keyring_secret_service"
+path = "tests/keyring_secret_service.rs"
+
+[[test]]
+name = "bridge_keyring"
+path = "tests/bridge_keyring.rs"
+
+[[test]]
+name = "bridge_tpm"
+path = "tests/bridge_tpm.rs"
 
 [dev-dependencies]
 tempfile = "3"

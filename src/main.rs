@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use immurok_passkey::Error;
 use immurok_passkey::cli::install::{self, HOST_NAME, InstallOptions};
 use immurok_passkey::cli::{self as commands};
+use immurok_passkey::crypto::UnlockProvider;
 use immurok_passkey::storage::sqlite::{CredentialStore, default_db_path};
 use immurok_passkey::{Config, run_host};
 use tracing_subscriber::EnvFilter;
@@ -44,6 +45,11 @@ enum Command {
         #[command(subcommand)]
         action: PinAction,
     },
+    /// Choose how the store is unlocked: PIN, Secret Service or TPM.
+    Unlock {
+        #[command(subcommand)]
+        action: UnlockAction,
+    },
     /// List stored credentials.
     List,
     /// Revoke a credential by hexadecimal prefix of its credential id.
@@ -63,6 +69,18 @@ enum PinAction {
     Rotate,
 }
 
+#[derive(Debug, Subcommand)]
+enum UnlockAction {
+    /// Report the active unlock provider and the store schema.
+    Provider,
+    /// Re-encrypt the store and protect it with a new PIN read from stdin.
+    SetPin,
+    /// Re-encrypt the store and custody the key in the desktop Secret Service.
+    SetKeyring,
+    /// Re-encrypt the store and seal the key to this machine's TPM.
+    SetTpm2,
+}
+
 fn main() -> ExitCode {
     init_tracing();
 
@@ -73,6 +91,10 @@ fn main() -> ExitCode {
         // message is fixed: clap would echo the rejected token, leaking it.
         if pin_has_unexpected_argument(&args) {
             eprintln!("{PIN_ARGUMENT_REJECTED}");
+            return ExitCode::from(2);
+        }
+        if unlock_has_unexpected_argument(&args) {
+            eprintln!("{UNLOCK_ARGUMENT_REJECTED}");
             return ExitCode::from(2);
         }
         if has_pin_argument(&args) {
@@ -131,7 +153,9 @@ fn main() -> ExitCode {
 fn is_cli_invocation(args: &[OsString]) -> bool {
     matches!(
         args.get(1).and_then(|arg| arg.to_str()),
-        Some("install" | "pin" | "list" | "revoke" | "--help" | "-h" | "--version" | "-V")
+        Some(
+            "install" | "pin" | "unlock" | "list" | "revoke" | "--help" | "-h" | "--version" | "-V"
+        )
     )
 }
 
@@ -159,13 +183,40 @@ const PIN_ARGUMENT_REJECTED: &str =
 /// `immurok-passkey pin migrate 1234` would otherwise reach clap, whose
 /// `unexpected argument '1234' found` message echoes the PIN.
 fn pin_has_unexpected_argument(args: &[OsString]) -> bool {
-    if args.get(1).and_then(|arg| arg.to_str()) != Some("pin") {
+    has_unexpected_argument(args, "pin", &PIN_TOKENS)
+}
+
+/// Tokens accepted after the `unlock` subcommand.
+const UNLOCK_TOKENS: [&str; 6] = [
+    "provider",
+    "set-pin",
+    "set-keyring",
+    "set-tpm2",
+    "-h",
+    "--help",
+];
+
+/// Fixed rejection message for an unexpected `unlock` argument. It never echoes
+/// the offending token, because that token may be the PIN itself.
+const UNLOCK_ARGUMENT_REJECTED: &str =
+    "error: unexpected argument for 'unlock'; the PIN is read from stdin";
+
+/// Whether `unlock` was invoked with any token outside [`UNLOCK_TOKENS`].
+///
+/// `immurok-passkey unlock set-pin 1234` would otherwise reach clap, whose
+/// `unexpected argument '1234' found` message echoes the PIN.
+fn unlock_has_unexpected_argument(args: &[OsString]) -> bool {
+    has_unexpected_argument(args, "unlock", &UNLOCK_TOKENS)
+}
+
+/// Whether `subcommand` was invoked with a token outside `allowed`.
+fn has_unexpected_argument(args: &[OsString], subcommand: &str, allowed: &[&str]) -> bool {
+    if args.get(1).and_then(|arg| arg.to_str()) != Some(subcommand) {
         return false;
     }
-    args.iter().skip(2).any(|arg| {
-        arg.to_str()
-            .is_none_or(|token| !PIN_TOKENS.contains(&token))
-    })
+    args.iter()
+        .skip(2)
+        .any(|arg| arg.to_str().is_none_or(|token| !allowed.contains(&token)))
 }
 
 /// Reads one PIN: from the terminal without echo when stdin is a TTY, from
@@ -275,6 +326,67 @@ fn run_cli(command: Command) -> Result<ExitCode, Error> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Command::Unlock { action } => match action {
+            UnlockAction::Provider => {
+                // Reporting the provider must not modify a v1 store: open it
+                // read-only, without the schema step `open_default` performs.
+                let store = open_existing_store_read_only()?;
+                let mut stdout = std::io::stdout().lock();
+                commands::unlock::provider(&store, &mut stdout)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            UnlockAction::SetPin => {
+                // The new PIN is read and validated first: an out-of-range PIN
+                // must not open (or create) the database.
+                let new_pin = read_pin("new PIN: ")?;
+                let mut store = open_existing_store()?;
+                let current_pin = if store.provider()? == UnlockProvider::Pin {
+                    Some(read_pin("current PIN: ")?)
+                } else {
+                    None
+                };
+                let mut stdout = std::io::stdout().lock();
+                commands::unlock::set_pin(
+                    &mut store,
+                    current_pin.as_ref().map(|pin| pin.as_str()),
+                    new_pin.as_str(),
+                    &mut stdout,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            UnlockAction::SetKeyring => {
+                let mut store = open_existing_store()?;
+                // Already on keyring: nothing to read, nothing to write.
+                let current_pin = if store.provider()? == UnlockProvider::Pin {
+                    Some(read_pin("current PIN: ")?)
+                } else {
+                    None
+                };
+                let mut stdout = std::io::stdout().lock();
+                commands::unlock::set_keyring(
+                    &mut store,
+                    current_pin.as_ref().map(|pin| pin.as_str()),
+                    &mut stdout,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            UnlockAction::SetTpm2 => {
+                let mut store = open_existing_store()?;
+                // Already on tpm2: nothing to read, nothing to write.
+                let current_pin = if store.provider()? == UnlockProvider::Pin {
+                    Some(read_pin("current PIN: ")?)
+                } else {
+                    None
+                };
+                let mut stdout = std::io::stdout().lock();
+                commands::unlock::set_tpm2(
+                    &mut store,
+                    current_pin.as_ref().map(|pin| pin.as_str()),
+                    &mut stdout,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Revoke { prefix } => {
             let mut store = CredentialStore::open_default()?;
             let mut stdout = std::io::stdout().lock();
@@ -304,12 +416,45 @@ fn pin_status() -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Opens the default store without ever creating it.
+///
+/// `unlock` commands operate on an existing installation: a missing database is
+/// reported instead of being created as an empty cleartext store.
+fn open_existing_store() -> Result<CredentialStore, Error> {
+    let path = default_db_path()?;
+    if !path.exists() {
+        return Err(Error::StorageError(format!(
+            "no credential store ({}); run `immurok-passkey pin migrate` first",
+            path.display()
+        )));
+    }
+    CredentialStore::open_default()
+}
+
+/// Opens the default store read-only.
+///
+/// `unlock provider` only reports metadata, so it must neither create a missing
+/// database nor let [`CredentialStore::open`] apply the v2 schema to a v1 store.
+fn open_existing_store_read_only() -> Result<CredentialStore, Error> {
+    let path = default_db_path()?;
+    if !path.exists() {
+        return Err(Error::StorageError(format!(
+            "no credential store ({}); run `immurok-passkey pin migrate` first",
+            path.display()
+        )));
+    }
+    CredentialStore::open_read_only(&path)
+}
+
 fn print_line(out: &mut impl Write, line: &str) -> Result<(), Error> {
     writeln!(out, "{line}").map_err(|err| Error::HostInternal(format!("write output: {err}")))
 }
 
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // `tss-esapi` logs one INFO line per context and floods a normal CLI run.
+    // Keep third-party TPM crates at `warn`; `RUST_LOG` still overrides it.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,tss_esapi=warn,tss_esapi_sys=warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

@@ -19,12 +19,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install native dependencies (TPM2 + D-Bus)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtss2-dev libdbus-1-dev pkg-config
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint code

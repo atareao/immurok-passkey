@@ -648,6 +648,15 @@
           "The authenticator already contains a credential for this account";
         throw new DOMException(message, "InvalidStateError");
       }
+      if (code === "UNLOCK_UNAVAILABLE") {
+        // El proveedor de desbloqueo del host (keyring/TPM) no tiene el
+        // material: ni la extension ni el selector nativo lo pueden aportar.
+        // Se rechaza sin fallback para no reabrir la peticion de PIN.
+        throw new DOMException(
+          "The immurok unlock provider is not available",
+          "NotAllowedError"
+        );
+      }
       if (code === "CANCELLED" || code === "INVALID_PIN") {
         // El usuario cerro la UI o agoto los intentos de PIN: no se reabre el
         // selector nativo, que volveria a preguntar lo mismo.

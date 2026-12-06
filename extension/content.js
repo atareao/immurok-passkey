@@ -24,6 +24,12 @@
   const RATE_LIMIT_WINDOW_MS = 60000;
   const MIN_PIN_LENGTH = 4;
   const MAX_PIN_ATTEMPTS = 3;
+  // Con proveedores sin PIN (keyring/TPM) el host responde `UNLOCK_UNAVAILABLE`
+  // cuando no tiene el material: no hay PIN que pedir ni reintento posible.
+  const UNLOCK_UNAVAILABLE = "UNLOCK_UNAVAILABLE";
+  const UNLOCK_NOTICE_TIMEOUT_MS = 10000;
+  const UNLOCK_UNAVAILABLE_MESSAGE =
+    "No se pudo desbloquear el almacén (keyring/TPM no disponible). Revisa tu llavero e inténtalo de nuevo.";
   // Cotas de validacion: nada que venga del mundo MAIN se reenvia sin acotar.
   const MAX_ORIGIN_LENGTH = 1024;
   const MAX_RP_ID_LENGTH = 253;
@@ -349,6 +355,20 @@
       }
     };
 
+    /**
+     * `UNLOCK_UNAVAILABLE`: el proveedor del host (keyring/TPM) no tiene el
+     * material. No se pide PIN, no se reintenta y no se cae a otro proveedor:
+     * se avisa y se rechaza (inject lo traduce a NotAllowedError).
+     */
+    const unlockUnavailable = () => {
+      session.finished = true;
+      session.pin = null;
+      // `showUnlockNotice` cierra la vista viva (PinPrompt incluido) antes de
+      // pintar el aviso: nunca queda un overlay huerfano.
+      showUnlockNotice();
+      reply(failure(session.id, UNLOCK_UNAVAILABLE, UNLOCK_UNAVAILABLE_MESSAGE));
+    };
+
     const onInvalidPin = (message) => {
       if (session.pin === null) {
         // Aun no se ha enviado PIN: el store esta cifrado y hay que pedirlo.
@@ -407,6 +427,10 @@
           onInvalidPin(response.error && response.error.message);
           return;
         }
+        if (code === UNLOCK_UNAVAILABLE) {
+          unlockUnavailable();
+          return;
+        }
         // Cualquier otro error del host se relay tal cual.
         finish(Object.assign({}, response, { id: session.id }));
       });
@@ -446,10 +470,13 @@
     ".actions button { padding: 0.5rem 0.9rem; border-radius: 0.4rem; font-size: 0.9rem; cursor: pointer; }",
     ".actions .primary { background: #2563eb; border: 1px solid #2563eb; color: #ffffff; }",
     ".actions .secondary { background: #ffffff; border: 1px solid #d1d5db; color: #111827; }",
-    ".actions button:focus { outline: 3px solid #2563eb; outline-offset: 1px; }"
+    ".actions button:focus { outline: 3px solid #2563eb; outline-offset: 1px; }",
+    // Aviso de proveedor no disponible: abajo y sin telon, no bloquea la pagina.
+    ".backdrop.notice { align-items: flex-end; background: transparent; pointer-events: none; }",
+    ".backdrop.notice .panel { pointer-events: auto; border-left: 4px solid #b45309; }"
   ].join("\n");
 
-  /** Vista abierta (PinPrompt o CredentialPicker) o null. */
+  /** Vista abierta (PinPrompt, CredentialPicker o aviso) o null. */
   let activeView = null;
 
   /**
@@ -804,6 +831,75 @@
     return overlay;
   }
 
+  /**
+   * Aviso accionable para `UNLOCK_UNAVAILABLE`: con keyring/TPM no hay PIN que
+   * pedir, asi que el flujo termina aqui. Se registra como vista activa para
+   * que `closeView` lo retire siempre (nueva peticion, exito o cancelacion) y
+   * no quede ningun overlay colgado. Se cierra con el boton, con Esc o al
+   * vencer el timeout.
+   */
+  function showUnlockNotice() {
+    closeView();
+    const overlay = createOverlay();
+    overlay.backdrop.setAttribute("class", "backdrop notice");
+
+    const panel = document.createElement("section");
+    panel.setAttribute("class", "panel");
+    panel.setAttribute("role", "alert");
+    panel.setAttribute("aria-live", "assertive");
+    panel.setAttribute("aria-labelledby", "immurok-unlock-title");
+    overlay.backdrop.appendChild(panel);
+
+    const title = document.createElement("h2");
+    title.id = "immurok-unlock-title";
+    title.textContent = "No se pudo desbloquear el almacén";
+    panel.appendChild(title);
+
+    const description = document.createElement("p");
+    description.textContent = UNLOCK_UNAVAILABLE_MESSAGE;
+    panel.appendChild(description);
+
+    const actions = document.createElement("div");
+    actions.setAttribute("class", "actions");
+    panel.appendChild(actions);
+
+    const dismiss = document.createElement("button");
+    dismiss.setAttribute("type", "button");
+    dismiss.setAttribute("class", "secondary");
+    dismiss.setAttribute("aria-label", "Cerrar aviso");
+    dismiss.textContent = "Entendido";
+    actions.appendChild(dismiss);
+
+    let timer = 0;
+    dismiss.addEventListener("click", () => {
+      closeView();
+    });
+    overlay.onKey = (event) => {
+      if (event.type === "keydown" && event.key === "Escape") {
+        event.preventDefault();
+        closeView();
+      }
+    };
+    // `closeView` invoca `clear()`: asi el timeout no dispara sobre una vista
+    // ya destruida.
+    overlay.clear = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
+    };
+    dismiss.focus();
+
+    activeView = overlay;
+    timer = setTimeout(() => {
+      timer = 0;
+      if (activeView === overlay) {
+        closeView();
+      }
+    }, UNLOCK_NOTICE_TIMEOUT_MS);
+    return overlay;
+  }
+
   function closeView() {
     const view = activeView;
     activeView = null;
@@ -878,6 +974,20 @@
       });
     };
 
+    /**
+     * `UNLOCK_UNAVAILABLE` en `discoverable` o en el `get` posterior: el
+     * proveedor no tiene el material, asi que no se pide PIN ni se reintenta.
+     * Se cierra la vista, se muestra el aviso y se rechaza (inject ->
+     * NotAllowedError).
+     */
+    const unlockUnavailable = () => {
+      session.pin = null;
+      session.finished = true;
+      discardViews();
+      showUnlockNotice();
+      reply(failure(session.id, UNLOCK_UNAVAILABLE, UNLOCK_UNAVAILABLE_MESSAGE));
+    };
+
     const cancelled = () => cancelRequest(session);
 
     const succeeded = (response) => {
@@ -944,6 +1054,10 @@
             retryPin("PIN incorrecto.");
             return;
           }
+          if (code === UNLOCK_UNAVAILABLE) {
+            unlockUnavailable();
+            return;
+          }
           failed(
             code,
             error ? String(error.message || error) : response && response.error && response.error.message
@@ -978,6 +1092,10 @@
           const code = response && response.error ? response.error.code : "HOST_ERROR";
           if (code === "INVALID_PIN") {
             retryPin("PIN incorrecto.");
+            return;
+          }
+          if (code === UNLOCK_UNAVAILABLE) {
+            unlockUnavailable();
             return;
           }
           failed(code, response && response.error && response.error.message);
