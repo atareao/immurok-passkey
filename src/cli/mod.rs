@@ -2,6 +2,7 @@
 //! credential inspection.
 
 pub mod install;
+pub mod pin;
 
 use std::io::Write;
 

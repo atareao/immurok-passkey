@@ -24,6 +24,7 @@ dirs = "6"
 hex = "0.4"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rpassword = "7"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -55,6 +56,10 @@ path = "tests/storage/encrypted_store.rs"
 [[test]]
 name = "storage_pin_rotation"
 path = "tests/storage/pin_rotation.rs"
+
+[[test]]
+name = "cli_pin"
+path = "tests/cli_pin.rs"
 
 [dev-dependencies]
 tempfile = "3"

@@ -29,7 +29,9 @@
   const registerButton = document.getElementById("register");
   const authenticateButton = document.getElementById("authenticate");
   const clearButton = document.getElementById("clear");
+  const forgetButton = document.getElementById("forget");
   const excludeCheckbox = document.getElementById("exclude");
+  const residentCheckbox = document.getElementById("resident");
   const metaOrigin = document.getElementById("meta-origin");
   const metaRp = document.getElementById("meta-rp");
   const metaCredential = document.getElementById("meta-credential");
@@ -263,6 +265,7 @@
   function setBusy(busy) {
     registerButton.disabled = busy;
     authenticateButton.disabled = busy;
+    forgetButton.disabled = busy;
     clearButton.disabled = busy;
   }
 
@@ -362,6 +365,19 @@
       appendLine("  excludeCredentials incluye la credencial guardada", "warn");
     }
 
+    // Modo residente: pide una credencial descubrible para poder probar el
+    // flujo usernameless. Sin marcar, se mantiene el comportamiento clasico.
+    const resident = residentCheckbox.checked;
+    const authenticatorSelection = resident
+      ? { userVerification: "preferred", residentKey: "required", requireResidentKey: true }
+      : { userVerification: "preferred", residentKey: "discouraged" };
+    appendLine(
+      resident
+        ? "  modo residente: residentKey=required (credencial descubrible)"
+        : "  modo por defecto: residentKey=discouraged",
+      "muted"
+    );
+
     try {
       const credential = await navigator.credentials.create({
         publicKey: {
@@ -372,7 +388,7 @@
             { type: "public-key", alg: -7 },
             { type: "public-key", alg: -257 }
           ],
-          authenticatorSelection: { userVerification: "preferred", residentKey: "discouraged" },
+          authenticatorSelection,
           attestation: "none",
           timeout: TIMEOUT_MS,
           excludeCredentials
@@ -405,7 +421,9 @@
 
     const allowCredentials = [];
     const storedId = storedCredentialId();
-    if (storedId) {
+    if (residentCheckbox.checked) {
+      appendLine("  flujo usernameless (allowCredentials vacio)", "warn");
+    } else if (storedId) {
       allowCredentials.push({ type: "public-key", id: base64UrlToBytes(storedId) });
     } else {
       appendLine("  sin credencial guardada: allowCredentials vacio (usernameless)", "warn");
@@ -462,6 +480,11 @@
 
   registerButton.addEventListener("click", register);
   authenticateButton.addEventListener("click", authenticate);
+  forgetButton.addEventListener("click", () => {
+    localStorage.removeItem(STORAGE_KEY);
+    renderMeta();
+    appendLine("credencial guardada olvidada", "muted");
+  });
   clearButton.addEventListener("click", () => {
     logElement.textContent = "";
     appendLine("log limpiado", "muted");
