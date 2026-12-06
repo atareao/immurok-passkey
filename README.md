@@ -39,7 +39,9 @@ antes de reenviar y el host ata `origin` ↔ `rpId` contra su allowlist.
 - Linux con el daemon `immurok` activo y una sesión logind válida (el socket
   `pam.sock` rechaza clientes sin sesión o sin ser el owner registrado).
 - Chrome, Chromium, Brave o Vivaldi ≥121; Firefox ≥128.
-- Rust 1.85 o superior (edition 2024) para compilar.
+- Rust 1.85 o superior (edition 2024) para compilar. La versión está fijada en
+  `rust-toolchain.toml` (1.100.0) y `rustup` la instala sola al ejecutar `cargo`
+  dentro del repo.
 - Dependencias nativas de compilación:
   - TSS 2.0: `tss-esapi` enlaza `libtss2` en build y en tiempo de ejecución.
   - D-Bus: `keyring` con `sync-secret-service` enlaza `libdbus-1` vía
