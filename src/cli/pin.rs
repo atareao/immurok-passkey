@@ -96,7 +96,7 @@ pub fn migrate(store: &mut CredentialStore, pin: &str, out: &mut impl Write) -> 
     validate_pin(pin)?;
     let report = store.migrate_to_encrypted(pin)?;
     let mut line = format!("migrated: {}, skipped: {}", report.migrated, report.skipped);
-    if report.already_v2 {
+    if report.already_v3 {
         line.push_str(" (already encrypted)");
     }
     write_line(out, &line)
@@ -265,8 +265,8 @@ mod tests {
             "v2 is reported as encrypted: {encrypted:?}"
         );
         assert!(
-            encrypted.contains("schema v2"),
-            "v2 schema version is shown: {encrypted:?}"
+            encrypted.contains("schema v3"),
+            "the v3 schema version is shown: {encrypted:?}"
         );
     }
 
@@ -449,8 +449,8 @@ mod tests {
 
         assert_eq!(
             store.migration_status().expect("status").schema_version,
-            2,
-            "the schema version is bumped"
+            3,
+            "the schema version is bumped to v3"
         );
         drop(store);
 

@@ -371,20 +371,33 @@ fn run_cli(command: Command) -> Result<ExitCode, Error> {
                 Ok(ExitCode::SUCCESS)
             }
             UnlockAction::SetTpm2 => {
-                let mut store = open_existing_store()?;
-                // Already on tpm2: nothing to read, nothing to write.
-                let current_pin = if store.provider()? == UnlockProvider::Pin {
-                    Some(read_pin("current PIN: ")?)
-                } else {
-                    None
-                };
-                let mut stdout = std::io::stdout().lock();
-                commands::unlock::set_tpm2(
-                    &mut store,
-                    current_pin.as_ref().map(|pin| pin.as_str()),
-                    &mut stdout,
-                )?;
-                Ok(ExitCode::SUCCESS)
+                // A build without the feature has no TPM backend at all, so it
+                // must fail before opening the store: opening would run the
+                // schema step and mutate a legacy database, and reading the
+                // current PIN would prompt for a secret that no code can use.
+                #[cfg(not(feature = "tpm2"))]
+                {
+                    Err(Error::UnlockUnavailable(
+                        "built without tpm2 support".to_owned(),
+                    ))
+                }
+                #[cfg(feature = "tpm2")]
+                {
+                    let mut store = open_existing_store()?;
+                    // Already on tpm2: nothing to read, nothing to write.
+                    let current_pin = if store.provider()? == UnlockProvider::Pin {
+                        Some(read_pin("current PIN: ")?)
+                    } else {
+                        None
+                    };
+                    let mut stdout = std::io::stdout().lock();
+                    commands::unlock::set_tpm2(
+                        &mut store,
+                        current_pin.as_ref().map(|pin| pin.as_str()),
+                        &mut stdout,
+                    )?;
+                    Ok(ExitCode::SUCCESS)
+                }
             }
         },
         Command::Revoke { prefix } => {

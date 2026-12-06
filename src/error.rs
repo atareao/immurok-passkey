@@ -81,6 +81,9 @@ pub enum Error {
     /// Persistence failure.
     #[error("storage error: {0}")]
     StorageError(String),
+    /// The master key was rotated while a request held an older generation.
+    #[error("rekey conflict: the store's key generation changed during the request")]
+    EpochConflict,
     /// Cryptographic failure (hashing, key encoding, at-rest age/Argon2id).
     #[error("crypto error: {0}")]
     CryptoError(String),
@@ -108,7 +111,7 @@ impl Error {
             Self::UserVerificationFailed => code::USER_VERIFICATION_FAILED,
             Self::DaemonUnavailable(_) => code::DAEMON_UNAVAILABLE,
             Self::VerifyTimeout => code::VERIFY_TIMEOUT,
-            Self::StorageError(_) => code::STORAGE_ERROR,
+            Self::StorageError(_) | Self::EpochConflict => code::STORAGE_ERROR,
             Self::CryptoError(_) | Self::DecryptionFailed => code::CRYPTO_ERROR,
             Self::HostInternal(_) | Self::Config(_) => code::HOST_INTERNAL,
         }
@@ -142,6 +145,9 @@ impl Error {
             Self::DaemonUnavailable(_) => "immurok daemon unavailable",
             Self::VerifyTimeout => "verification timed out",
             Self::StorageError(_) => "storage failure",
+            Self::EpochConflict => {
+                "rekey conflict: the master key was rotated during the request; retry"
+            }
             Self::CryptoError(_) => "cryptographic failure",
             Self::HostInternal(_) | Self::Config(_) => "internal error",
         }
@@ -201,6 +207,7 @@ mod tests {
             ),
             (Error::VerifyTimeout, code::VERIFY_TIMEOUT),
             (Error::StorageError("disk".into()), code::STORAGE_ERROR),
+            (Error::EpochConflict, code::STORAGE_ERROR),
             (Error::CryptoError("bad".into()), code::CRYPTO_ERROR),
             (Error::HostInternal("boom".into()), code::HOST_INTERNAL),
             (Error::Config("bad toml".into()), code::HOST_INTERNAL),
@@ -209,6 +216,20 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(err.code(), expected);
         }
+    }
+
+    #[test]
+    fn epoch_conflict_is_a_storage_error_that_names_the_rekey() {
+        let err = Error::EpochConflict;
+        assert_eq!(err.code(), code::STORAGE_ERROR);
+        let payload = err.payload();
+        assert_eq!(payload.code, "STORAGE_ERROR");
+        assert!(
+            payload.message.starts_with("rekey conflict"),
+            "the page is told this was a rekey race: {payload:?}"
+        );
+        assert!(err.to_string().starts_with("rekey conflict"));
+        assert!(err.fallback_allowed(), "the page may still fall back");
     }
 
     #[test]

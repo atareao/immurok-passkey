@@ -98,11 +98,11 @@ fn migrates_a_cleartext_database_to_encrypted_v2() {
     let report = store.migrate_to_encrypted(PIN).expect("migrate");
     assert_eq!(report.migrated, 2, "both credentials are encrypted");
     assert_eq!(report.skipped, 0);
-    assert!(!report.already_v2);
+    assert!(!report.already_v3);
     assert_eq!(
         store.migration_status().expect("status").schema_version,
-        2,
-        "schema_version is bumped"
+        3,
+        "schema_version is bumped to v3"
     );
     drop(store);
 
@@ -147,11 +147,11 @@ fn migration_is_idempotent_and_does_not_re_encrypt() {
     let mut store = CredentialStore::open(&path).expect("reopen v1");
     let first = store.migrate_to_encrypted(PIN).expect("first migration");
     assert_eq!(first.migrated, 1);
-    assert!(!first.already_v2);
+    assert!(!first.already_v3);
     let before = blob_of(&path, &[0xaa; 32]);
 
     let second = store.migrate_to_encrypted(PIN).expect("second migration");
-    assert!(second.already_v2, "the database is already v2");
+    assert!(second.already_v3, "the database is already encrypted (v3)");
     assert_eq!(second.migrated, 0, "nothing is re-encrypted");
     assert_eq!(second.skipped, 0);
 
@@ -248,6 +248,96 @@ fn upgrades_a_legacy_v1_table_with_a_not_null_key_column() {
     assert!(!found.discoverable, "legacy rows are non-resident");
 }
 
+/// Scenario: a v2 store is migrated to v3 when it is opened for writing.
+#[test]
+fn opening_a_v2_store_adds_the_key_epoch_and_keeps_every_blob() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+
+    {
+        let store = CredentialStore::open(&path).expect("open v1");
+        store
+            .insert(credential(&[0xaa; 32], "alice"))
+            .expect("insert");
+        let mut store = CredentialStore::open(&path).expect("reopen v1");
+        store.migrate_to_encrypted(PIN).expect("migrate");
+    }
+    let alice_before = blob_of(&path, &[0xaa; 32]);
+    let canary_before = config_value(&path, "canary");
+
+    // Rewind the file to a genuine v2 store: no `key_epoch` column and
+    // `schema_version` back at 2, with the very blobs v2 wrote.
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw open");
+        conn.execute_batch(
+            "ALTER TABLE storage_config DROP COLUMN key_epoch;
+             UPDATE storage_config SET value = '2' WHERE key = 'schema_version';",
+        )
+        .expect("rewind to v2");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM storage_config WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(version, "2", "the fixture is a v2 store");
+    }
+
+    let store = CredentialStore::open(&path).expect("open v2");
+    assert_eq!(
+        store.migration_status().expect("status").schema_version,
+        3,
+        "opening a v2 store migrates it to v3"
+    );
+    assert_eq!(store.key_epoch().expect("key epoch"), 0, "starts at 0");
+    drop(store);
+
+    assert_eq!(blob_of(&path, &[0xaa; 32]), alice_before, "blobs untouched");
+    assert_eq!(
+        config_value(&path, "canary"),
+        canary_before,
+        "canary untouched"
+    );
+
+    // The key and provider of v2 still open and decrypt the store.
+    let store = CredentialStore::open_encrypted(&path, PIN).expect("the v2 PIN still opens it");
+    assert_eq!(
+        store
+            .find(RP, None)
+            .expect("find")
+            .expect("alice")
+            .private_key_der,
+        DER,
+        "credentials still decrypt with the previous key"
+    );
+}
+
+/// Scenario: a cleartext store reports epoch 0, and a migrated one starts at 0.
+#[test]
+fn a_cleartext_store_reports_epoch_zero_and_a_migration_starts_at_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+
+    let mut store = CredentialStore::open(&path).expect("open v1");
+    assert_eq!(store.key_epoch().expect("key epoch"), 0, "v1 has no epoch");
+    store
+        .insert(credential(&[0xaa; 32], "alice"))
+        .expect("insert");
+    store.migrate_to_encrypted(PIN).expect("migrate");
+
+    assert_eq!(
+        store.migration_status().expect("status").schema_version,
+        3,
+        "a migrated store is born in v3"
+    );
+    assert_eq!(
+        store.key_epoch().expect("key epoch"),
+        0,
+        "epoch starts at 0"
+    );
+}
+
 /// A cleartext database has no canary, so it cannot be opened with a PIN.
 #[test]
 fn opening_a_cleartext_database_with_a_pin_is_refused() {
@@ -298,4 +388,87 @@ fn migrating_with_an_empty_pin_is_rejected() {
         1,
         "a failed migration leaves the database untouched"
     );
+}
+
+/// Rewinds a migrated store to a genuine v2 shape: no `key_epoch` column and
+/// `schema_version = 2`.
+fn rewind_to_v2(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path).expect("raw open");
+    conn.execute_batch(
+        "ALTER TABLE storage_config DROP COLUMN key_epoch;
+         UPDATE storage_config SET value = '2' WHERE key = 'schema_version';",
+    )
+    .expect("rewind to v2");
+}
+
+/// A v1 store with one credential, migrated to the current encrypted schema.
+fn encrypted_v3(path: &std::path::Path) {
+    {
+        let store = CredentialStore::open(path).expect("open v1");
+        store
+            .insert(credential(&[0xaa; 32], "alice"))
+            .expect("insert");
+    }
+    let mut store = CredentialStore::open(path).expect("reopen v1");
+    store.migrate_to_encrypted(PIN).expect("migrate");
+}
+
+/// Two opens of the same v2 store: the first migrates it, the second is a
+/// no-op. The v3 `ALTER` runs inside an immediate transaction and re-checks the
+/// column, so a concurrent or repeated open never aborts with `duplicate column
+/// name`.
+#[test]
+fn opening_a_v2_store_twice_migrates_once_and_keeps_the_data() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    encrypted_v3(&path);
+    rewind_to_v2(&path);
+
+    let first = CredentialStore::open(&path).expect("first open migrates v2 -> v3");
+    assert_eq!(
+        first.migration_status().expect("status").schema_version,
+        3,
+        "the first open upgrades the schema"
+    );
+    assert_eq!(
+        first.key_epoch().expect("epoch"),
+        0,
+        "the column defaults to 0"
+    );
+    assert_eq!(first.list().expect("list").len(), 1, "data survives");
+    drop(first);
+
+    let second = CredentialStore::open(&path).expect("the second open is a no-op");
+    assert_eq!(
+        second.migration_status().expect("status").schema_version,
+        3,
+        "the schema stays at v3"
+    );
+    assert_eq!(second.key_epoch().expect("epoch"), 0);
+    assert_eq!(second.list().expect("list").len(), 1, "data is untouched");
+}
+
+/// Retry after the `ALTER` already ran: a v2 marker with `key_epoch` present
+/// must be upgraded without a `duplicate column name` failure.
+#[test]
+fn opening_a_v2_store_that_already_has_the_v3_column_does_not_fail() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credentials.db");
+    encrypted_v3(&path);
+    rewind_to_v2(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw open");
+        conn.execute_batch(
+            "ALTER TABLE storage_config ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 0;",
+        )
+        .expect("re-add the v3 column");
+    }
+
+    let store = CredentialStore::open(&path).expect("open with the column already there");
+    assert_eq!(
+        store.migration_status().expect("status").schema_version,
+        3,
+        "the version marker is still upgraded"
+    );
+    assert_eq!(store.key_epoch().expect("epoch"), 0);
 }

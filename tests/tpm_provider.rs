@@ -10,6 +10,8 @@
 //! The test double is compiled only in debug builds, exactly like the
 //! file-backed keyring mock, so a release binary cannot be pointed at it.
 
+#![cfg(feature = "tpm2")]
+
 use std::sync::Arc;
 
 use immurok_passkey::crypto::MasterKey;

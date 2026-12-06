@@ -21,13 +21,15 @@ use crate::cli::pin::{SCHEMA_VERSION_ENCRYPTED, validate_pin};
 use crate::crypto::UnlockProvider;
 use crate::crypto::age_wrapper::{AgeEncryptor, Argon2Params};
 use crate::crypto::keyring_provider::KeyringProvider;
+#[cfg(feature = "tpm2")]
 use crate::crypto::tpm_provider::TpmProvider;
 use crate::error::Error;
 use crate::storage::sqlite::CredentialStore;
 
-/// Reports the active provider and the store schema.
+/// Reports the active provider, the store schema and its `key_epoch`.
 ///
-/// Never asks for a secret and never modifies the database.
+/// Never asks for a secret and never modifies the database: the epoch is read
+/// from `storage_config`, so a store that predates v3 reports `0`.
 ///
 /// # Errors
 ///
@@ -45,8 +47,9 @@ pub fn provider(store: &CredentialStore, out: &mut impl Write) -> Result<(), Err
     write_line(
         out,
         &format!(
-            "provider: {provider} (schema v{}, {state})",
-            status.schema_version
+            "provider: {provider} (schema v{}, {state}, key_epoch: {})",
+            status.schema_version,
+            store.key_epoch()?
         ),
     )
 }
@@ -181,6 +184,7 @@ pub fn set_keyring(
 /// (with a hint about the `tss` group) or the current provider cannot supply its
 /// key, and [`Error::StorageError`] when the store is cleartext (v1) or the
 /// re-encryption transaction fails (the sealed blob is then removed).
+#[cfg(feature = "tpm2")]
 pub fn set_tpm2(
     store: &mut CredentialStore,
     current_pin: Option<&str>,
@@ -235,6 +239,29 @@ pub fn set_tpm2(
     }
 }
 
+/// Re-encrypts the store and seals the key to this machine's TPM.
+///
+/// This build was compiled without the `tpm2` feature (and therefore without
+/// the `tss-esapi` dependency), so there is no TPM backend to seal to. The
+/// command fails before touching the store and names the missing feature.
+///
+/// # Errors
+///
+/// Always returns [`Error::UnlockUnavailable`] mentioning `built without tpm2
+/// support`.
+#[cfg(not(feature = "tpm2"))]
+pub fn set_tpm2(
+    _store: &mut CredentialStore,
+    _current_pin: Option<&str>,
+    _out: &mut impl Write,
+) -> Result<(), Error> {
+    Err(Error::UnlockUnavailable(
+        "built without tpm2 support; recompile with the `tpm2` feature to use \
+         `unlock set-tpm2`"
+            .to_owned(),
+    ))
+}
+
 /// Unlocks `store` with whatever the current `provider` demands.
 fn unlock_current(
     store: &mut CredentialStore,
@@ -264,6 +291,7 @@ fn discard_keyring_material(keyring: &KeyringProvider) {
 /// Best-effort removal of a sealed blob written by a move that aborts.
 ///
 /// See [`discard_keyring_material`].
+#[cfg(feature = "tpm2")]
 fn discard_tpm_material(tpm: &TpmProvider) {
     if let Err(err) = tpm.remove_blob() {
         tracing::debug!(error = %err, "could not remove the sealed blob of an aborted move");
@@ -286,19 +314,32 @@ fn remove_stale_provider_material(store: &CredentialStore, previous: UnlockProvi
                 tracing::debug!(error = %err, "could not reach the keyring to clean up");
             }
         },
-        UnlockProvider::Tpm2 => match store.tpm_provider() {
-            Ok(provider) => {
-                if let Err(err) = provider.remove_blob() {
-                    tracing::debug!(error = %err, "could not remove the stale sealed blob");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "could not reach the TPM to clean up");
-            }
-        },
+        UnlockProvider::Tpm2 => remove_stale_tpm_material(store),
         UnlockProvider::Pin => {}
     }
 }
+
+/// Best-effort removal of the sealed blob the previous `tpm2` provider used.
+///
+/// Only a build with the `tpm2` feature can reach a TPM, so a build without it
+/// has no sealed material to clean up.
+#[cfg(feature = "tpm2")]
+fn remove_stale_tpm_material(store: &CredentialStore) {
+    match store.tpm_provider() {
+        Ok(provider) => {
+            if let Err(err) = provider.remove_blob() {
+                tracing::debug!(error = %err, "could not remove the stale sealed blob");
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "could not reach the TPM to clean up");
+        }
+    }
+}
+
+/// No-op counterpart of the `tpm2` cleanup for a build without that feature.
+#[cfg(not(feature = "tpm2"))]
+fn remove_stale_tpm_material(_store: &CredentialStore) {}
 
 fn write_line(out: &mut impl Write, line: &str) -> Result<(), Error> {
     writeln!(out, "{line}").map_err(|err| Error::HostInternal(format!("write output: {err}")))

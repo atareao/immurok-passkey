@@ -37,24 +37,36 @@ Invariantes:
 
 ## Requisitos de compilación y de ejecución
 
-Compilar requiere dos bibliotecas nativas, detectadas ambas por `pkg-config`
-(`tss2-esys` para el proveedor `tpm2` y `dbus-1` para el proveedor `keyring`,
-este último vía `keyring` → `dbus-secret-service` → `dbus` → `libdbus-sys`):
+Compilar requiere detectar por `pkg-config` la `dbus-1` que usa el proveedor
+`keyring` (`keyring` → `dbus-secret-service` → `dbus` → `libdbus-sys`). El
+proveedor `tpm2` es un feature de cargo (`tpm2`, activo por defecto) y añade
+`tss2-esys` → `libtss2`:
 
 | Distribución | Paquete |
 |---|---|
 | Arch | `sudo pacman -S tpm2-tss dbus pkgconf` |
 | Debian/Ubuntu | `sudo apt install libtss2-dev libdbus-1-dev pkg-config` |
 
-La CI de `.github/workflows/ci.yml` instala `libtss2-dev`, `libdbus-1-dev` y
-`pkg-config` antes de compilar.
+La CI de `.github/workflows/ci.yml` cubre las dos variantes: el job `rust`
+instala `libtss2-dev`, `libdbus-1-dev` y `pkg-config`; el job
+`rust-no-default-features` instala solo `libdbus-1-dev` y `pkg-config`.
 
-El enlazado de `libtss2` es **dinámico**: `libtss2-esys` tiene que estar presente
-también en el host donde corre el binario. Sin ella, el proceso no arranca,
-aunque uses `pin` o `keyring` (el cargador falla antes que cualquier código). Un
-feature de cargo `tpm2` que haga opcional el proveedor queda como follow-up. Lo
-mismo vale para `libdbus-1`: sin ella, el proveedor `keyring` no puede abrir el
-Secret Service.
+### Matriz de compilación
+
+| Build | Feature `tpm2` | Dependencias del sistema | `unlock set-tpm2` |
+|---|---|---|---|
+| `cargo build` | sí (default) | `libtss2-dev` + `libdbus-1-dev` + `pkg-config` | disponible |
+| `cargo build --no-default-features` | no | `libdbus-1-dev` + `pkg-config` | no |
+
+Sin el feature `tpm2` no se enlaza `libtss2` en absoluto, de modo que el
+binario arranca en un host sin TSS 2.0. A cambio, `unlock set-tpm2` falla con
+`built without tpm2 support`, y si una BD persistida tiene
+`provider = 'tpm2'` el desbloqueo responde `UNLOCK_UNAVAILABLE` (no hay
+caída a otro proveedor).
+
+El enlazado de `libdbus-1` es **dinámico**: `libdbus-1` tiene que estar
+presente también en el host donde corre el binario, en las dos variantes, o el
+proveedor `keyring` no puede abrir el Secret Service.
 
 ## Ventana de crash al cambiar de proveedor
 
@@ -74,15 +86,6 @@ paso 3 deja una entrada o un blob huérfanos que ningún store usa. Son
 inofensivos (no descifran nada) y una nueva ejecución de `unlock set-*` los
 reemplaza; no hay recuperación automática de esa basura.
 
-## Aviso: cierra el navegador antes de cambiar de proveedor
-
-El host y el `unlock set-*` son dos procesos independientes. Un navegador abierto
-puede resolver una sesión con el proveedor anterior justo mientras el CLI
-re-cifra y borra su material, y quedarse con una clave que ya no abre la BD
-(sus peticiones fallarán con `UNLOCK_UNAVAILABLE` hasta que recargue la
-extensión). Cierra el navegador antes de cambiar de proveedor. Un *epoch guard*
-compartido (el host relee el proveedor en cada petición) queda como follow-up.
-
 ## Cómo deshacer todo y volver a `pin`
 
 Siempre se puede volver al proveedor `pin` mientras el proveedor actual todavía
@@ -93,9 +96,12 @@ entregue su clave:
 immurok-passkey unlock set-pin
 
 # comprobar el resultado
-immurok-passkey unlock provider        # pin (schema v2, encrypted)
+immurok-passkey unlock provider        # pin (schema v3, encrypted, key_epoch: 0)
 immurok-passkey pin status
 ```
+
+`schema v3` añade `key_epoch`, la generación de la clave maestra: `rekey` la
+incrementa para que una petición con un epoch viejo no pueda escribir.
 
 Al terminar se borra el material del proveedor anterior (entrada del Secret
 Service o `master.key.tpm`). Si ese material ya se perdió (entrada borrada, blob

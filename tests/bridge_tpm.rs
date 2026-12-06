@@ -6,6 +6,8 @@
 //! Everything runs against the software TPM double, so no hardware (and no
 //! membership of the `tss` group) is required.
 
+#![cfg(feature = "tpm2")]
+
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
