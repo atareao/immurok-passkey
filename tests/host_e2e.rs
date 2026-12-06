@@ -87,8 +87,8 @@ fn create_then_get_round_trip_with_a_mock_daemon() {
         .expect("credentialId")
         .to_owned();
 
-    // Discoverable credentials are unsupported, so the assertion must name the
-    // credential that registration just persisted.
+    // The assertion names the credential that registration just persisted;
+    // discoverable credentials are also supported via the picker path.
     let get = serde_json::to_vec(&json!({
         "id": "e2e-get",
         "action": "get",

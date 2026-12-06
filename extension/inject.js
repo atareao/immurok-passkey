@@ -7,6 +7,10 @@
  * el metodo original del navegador; en create un timeout del puente no delega
  * para no duplicar la credencial (posible persistencia con respuesta perdida).
  *
+ * `get` sin allowCredentials (o con `mediation:"conditional"`) se trata como
+ * usernameless: se pide `discoverable` y el content script (ISOLATED) recoge
+ * el PIN y elige la credencial. El PIN nunca pasa por este mundo.
+ *
  * Este fichero NO usa APIs de extension: solo WebAuthn, DOM y postMessage.
  */
 (() => {
@@ -23,9 +27,13 @@
   const PAGE_SOURCE = "immurok-page";
   const EXT_SOURCE = "immurok-ext";
   const REQUEST_TIMEOUT_MS = 60000;
+  // Un flujo usernameless incluye PIN + seleccion del usuario: se le da mas
+  // margen que a una simple firma.
+  const USER_INTERACTION_TIMEOUT_MS = 120000;
   const INJECTED_FLAG = Symbol.for("immurok.passkey.bridge.injected");
   const ACTION_CREATE = "create";
   const ACTION_GET = "get";
+  const ACTION_DISCOVERABLE = "discoverable";
   const B64URL_PAD = /=+$/;
 
   // Un documento con origen opaco (sandbox, data:, about:blank) no puede usar
@@ -150,6 +158,17 @@
     return bytes ? bytes.buffer : null;
   }
 
+  function stringToBytes(text) {
+    if (typeof TextEncoder === "function") {
+      return new TextEncoder().encode(text);
+    }
+    const bytes = new Uint8Array(text.length);
+    for (let index = 0; index < text.length; index += 1) {
+      bytes[index] = text.charCodeAt(index) & 0xff;
+    }
+    return bytes;
+  }
+
   /* ------------------------------------------------------------------ *
    * Construccion de peticiones
    * ------------------------------------------------------------------ */
@@ -197,6 +216,39 @@
     return descriptors;
   }
 
+  /** `authenticatorSelection` (create) → campos planos que entiende el host. */
+  const RESIDENT_KEY_VALUES = ["required", "preferred", "discouraged"];
+  const USER_VERIFICATION_VALUES = ["required", "preferred", "discouraged"];
+
+  function readAuthenticatorSelection(publicKey) {
+    const selection =
+      publicKey.authenticatorSelection && typeof publicKey.authenticatorSelection === "object"
+        ? publicKey.authenticatorSelection
+        : null;
+    const result = {};
+    if (!selection) {
+      return result;
+    }
+    // La residencia es lo que hace la credencial discoverable en el host: sin
+    // propagarla, el host guarda `discoverable=false` y el picker queda vacio.
+    if (
+      typeof selection.residentKey === "string" &&
+      RESIDENT_KEY_VALUES.indexOf(selection.residentKey) !== -1
+    ) {
+      result.residentKey = selection.residentKey;
+    }
+    if (typeof selection.requireResidentKey === "boolean") {
+      result.requireResidentKey = selection.requireResidentKey;
+    }
+    if (
+      typeof selection.userVerification === "string" &&
+      USER_VERIFICATION_VALUES.indexOf(selection.userVerification) !== -1
+    ) {
+      result.userVerification = selection.userVerification;
+    }
+    return result;
+  }
+
   function buildCreateRequest(publicKey) {
     const challenge = bytesToBase64Url(publicKey.challenge);
     if (!challenge) {
@@ -221,15 +273,18 @@
     if (!excludeCredentials) {
       return null;
     }
-    return {
-      id: newRequestId(),
-      action: ACTION_CREATE,
-      origin: PAGE_ORIGIN,
-      rp: { id: rpId, name: typeof rp.name === "string" ? rp.name : "" },
-      user: { id: userId, name: userName, displayName },
-      challenge,
-      excludeCredentials
-    };
+    return Object.assign(
+      {
+        id: newRequestId(),
+        action: ACTION_CREATE,
+        origin: PAGE_ORIGIN,
+        rp: { id: rpId, name: typeof rp.name === "string" ? rp.name : "" },
+        user: { id: userId, name: userName, displayName },
+        challenge,
+        excludeCredentials
+      },
+      readAuthenticatorSelection(publicKey)
+    );
   }
 
   function buildGetRequest(publicKey) {
@@ -245,13 +300,56 @@
     if (!allowCredentials) {
       return null;
     }
-    return {
+    const request = {
       id: newRequestId(),
       action: ACTION_GET,
       origin: PAGE_ORIGIN,
       rpId,
       challenge,
       allowCredentials
+    };
+    if (
+      typeof publicKey.userVerification === "string" &&
+      USER_VERIFICATION_VALUES.indexOf(publicKey.userVerification) !== -1
+    ) {
+      request.userVerification = publicKey.userVerification;
+    }
+    return request;
+  }
+
+  /**
+   * `get` sin lista de credenciales (usernameless) o con `mediation:"conditional"`.
+   * El content script recoge el PIN, lista las credenciales residentes y elige:
+   * el hook nunca ve el PIN.
+   */
+  function isUsernameless(publicKey, options) {
+    if (options && options.mediation === "conditional") {
+      return true;
+    }
+    const allow = publicKey.allowCredentials;
+    if (allow === undefined || allow === null) {
+      return true;
+    }
+    return Array.isArray(allow) && allow.length === 0;
+  }
+
+  function buildDiscoverableRequest(publicKey) {
+    const challenge = bytesToBase64Url(publicKey.challenge);
+    if (!challenge) {
+      return null;
+    }
+    const rpId =
+      typeof publicKey.rpId === "string" && publicKey.rpId.length > 0
+        ? publicKey.rpId
+        : location.hostname;
+    // `challenge` no lo usa el host para listar, pero el content script lo
+    // necesita para el `get` posterior con la credencial elegida.
+    return {
+      id: newRequestId(),
+      action: ACTION_DISCOVERABLE,
+      origin: PAGE_ORIGIN,
+      rpId,
+      challenge
     };
   }
 
@@ -263,9 +361,10 @@
     return { id, ok: false, error: { code, message } };
   }
 
-  function sendRequest(payload, signal) {
+  function sendRequest(payload, signal, timeoutMs) {
     return new Promise((resolve) => {
       const id = payload.id;
+      const timeout = typeof timeoutMs === "number" ? timeoutMs : REQUEST_TIMEOUT_MS;
       let settled = false;
 
       const finish = (response) => {
@@ -283,7 +382,7 @@
 
       const timer = setTimeout(() => {
         finish(errorResponse(id, "BRIDGE_TIMEOUT", "No response from the immurok bridge"));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeout);
 
       const onAbort = () => {
         finish(errorResponse(id, "ABORTED", "The operation was aborted"));
@@ -325,11 +424,10 @@
         return;
       }
 
-      let finish = typeof payload.id === "string" ? pending.get(payload.id) : undefined;
-      if (!finish && (payload.id === null || payload.id === undefined) && pending.size === 1) {
-        // El host puede responder con id nulo si no pudo leer el JSON.
-        finish = pending.values().next().value;
-      }
+      // Solo una respuesta con `id` string correlaciona: un id nulo, numerico
+      // o ausente se ignora (si no, una respuesta huerfana resolveria la
+      // peticion equivocada, o la unica pendiente, por accidente).
+      const finish = typeof payload.id === "string" ? pending.get(payload.id) : undefined;
       if (typeof finish !== "function") {
         return;
       }
@@ -414,7 +512,38 @@
     return response;
   }
 
-  function buildCredential(action, payload) {
+  /**
+   * El host de Fase 1 anida la asercion en `response`; el contrato M3 la manda
+   * plana y sin `clientDataJSON`. Se aceptan ambas formas y, si falta, se
+   * reconstruye el client data con el formato byte-exacto del host
+   * (`{"type":"webauthn.get","challenge":…,"origin":…,"crossOrigin":false}`).
+   */
+  function resolveResponseData(action, payload, request) {
+    if (payload.response && typeof payload.response === "object") {
+      return payload.response;
+    }
+    const responseData = {
+      clientDataJSON: payload.clientDataJSON,
+      attestationObject: payload.attestationObject,
+      authenticatorData: payload.authenticatorData,
+      signature: payload.signature,
+      userHandle: payload.userHandle
+    };
+    if (action === ACTION_GET && !responseData.clientDataJSON && request) {
+      if (typeof request.challenge === "string" && typeof request.origin === "string") {
+        const clientData = JSON.stringify({
+          type: "webauthn.get",
+          challenge: request.challenge,
+          origin: request.origin,
+          crossOrigin: false
+        });
+        responseData.clientDataJSON = bytesToBase64Url(stringToBytes(clientData));
+      }
+    }
+    return responseData;
+  }
+
+  function buildCredential(action, payload, request) {
     const rawId = base64UrlToBuffer(payload.rawId || payload.credentialId);
     if (!rawId) {
       throw new Error("invalid rawId");
@@ -423,8 +552,7 @@
       typeof payload.rawId === "string" ? payload.rawId : bytesToBase64Url(rawId)
     ).replace(B64URL_PAD, "");
     const type = typeof payload.type === "string" ? payload.type : "public-key";
-    const responseData =
-      payload.response && typeof payload.response === "object" ? payload.response : {};
+    const responseData = resolveResponseData(action, payload, request);
     const response =
       action === ACTION_CREATE
         ? buildAttestationResponse(responseData)
@@ -471,9 +599,16 @@
     }
 
     const publicKey = options.publicKey;
+    const usernameless = action === ACTION_GET && isUsernameless(publicKey, options);
     let payload = null;
     try {
-      payload = action === ACTION_CREATE ? buildCreateRequest(publicKey) : buildGetRequest(publicKey);
+      if (action === ACTION_CREATE) {
+        payload = buildCreateRequest(publicKey);
+      } else if (usernameless) {
+        payload = buildDiscoverableRequest(publicKey);
+      } else {
+        payload = buildGetRequest(publicKey);
+      }
     } catch (_error) {
       payload = null;
     }
@@ -484,10 +619,14 @@
     let response;
     inFlight.add(options);
     try {
-      response = await sendRequest(payload, options.signal);
+      response = await sendRequest(
+        payload,
+        options.signal,
+        usernameless ? USER_INTERACTION_TIMEOUT_MS : REQUEST_TIMEOUT_MS
+      );
       if (response && response.ok === true) {
         try {
-          return buildCredential(action, response);
+          return buildCredential(action, response, payload);
         } catch (_error) {
           if (action === ACTION_CREATE) {
             // El host ya persistio la credencial: un fallback crearia otra.
@@ -508,6 +647,14 @@
           (response.error && response.error.message) ||
           "The authenticator already contains a credential for this account";
         throw new DOMException(message, "InvalidStateError");
+      }
+      if (code === "CANCELLED" || code === "INVALID_PIN") {
+        // El usuario cerro la UI o agoto los intentos de PIN: no se reabre el
+        // selector nativo, que volveria a preguntar lo mismo.
+        throw new DOMException(
+          code === "INVALID_PIN" ? "Incorrect PIN" : "The request was cancelled",
+          "NotAllowedError"
+        );
       }
       if (action === ACTION_CREATE && code === "BRIDGE_TIMEOUT") {
         // El host pudo persistir y perderse la respuesta: un fallback crearia

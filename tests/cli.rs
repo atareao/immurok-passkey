@@ -100,6 +100,8 @@ fn new_credential(id: &[u8], user: &str) -> NewCredential {
         user_id: user.as_bytes().to_vec(),
         user_name: user.to_owned(),
         private_key_der: vec![0x30, 0x01, 0x02],
+        discoverable: false,
+        user_display_name: String::new(),
     }
 }
 

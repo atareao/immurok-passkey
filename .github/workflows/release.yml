@@ -1,0 +1,93 @@
+name: Release extension
+
+# Empaqueta la extension MV3 en tag de release y publica los .zip como artifact.
+# Dos destinos: Chrome Web Store (service_worker) y Firefox AMO (scripts).
+# Ver docs/fase2-publicacion-stores.md
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version a empaquetar (se ignora, se lee del manifiesto)"
+        required: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Version coordinada (tag == manifest == Cargo.toml)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          manifest="$(jq -r .version extension/manifest.json)"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "tag=$tag manifest=$manifest crate=$crate"
+          test "$tag" = "$manifest" || { echo "::error::tag v$tag != manifest $manifest"; exit 1; }
+          test "$manifest" = "$crate" || { echo "::error::manifest $manifest != Cargo.toml $crate"; exit 1; }
+
+      - name: Check JS and manifest
+        run: |
+          node --check extension/inject.js
+          node --check extension/content.js
+          node --check extension/background.js
+          node --check extension/scripts/make-icons.mjs
+          node --check extension/scripts/zip.mjs
+          node --check extension/scripts/package.mjs
+          jq -e . extension/manifest.json >/dev/null
+
+      - name: Unit tests
+        run: node --test "extension/test/unit/**/*.test.js"
+
+      - name: Build icons and zips
+        run: |
+          node extension/scripts/make-icons.mjs
+          node extension/scripts/package.mjs
+          ls -la dist
+
+      - name: Verify artifacts
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version extension/manifest.json)"
+          for zip in "dist/immurok-passkey-${version}.zip" "dist/immurok-passkey-${version}-firefox.zip"; do
+            test -f "$zip"
+            unzip -t "$zip" >/dev/null
+            count="$(unzip -Z1 "$zip" | wc -l)"
+            echo "$zip -> $count ficheros"
+            test "$count" -eq 8
+            if unzip -Z1 "$zip" | grep -Eq '^(test|scripts|dist)/'; then
+              echo "::error::$zip incluye ficheros de desarrollo"
+              exit 1
+            fi
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-zips
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

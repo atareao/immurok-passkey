@@ -146,3 +146,16 @@ fn empty_frame_is_rejected_and_the_loop_continues() {
     assert_eq!(second["id"], "req-get");
     assert_eq!(second["error"]["code"], "STORAGE_ERROR");
 }
+
+/// Scenario 8: `cancel` is acknowledged even when no database is available, so
+/// an aborted ceremony never surfaces a storage error to the page.
+#[test]
+fn cancel_is_acknowledged_without_a_database() {
+    let responses = run(&config(), None, &[br#"{"id":"cx","action":"cancel"}"#]);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], "cx");
+    assert_eq!(responses[0]["ok"], true, "cancel never needs storage");
+    assert!(responses[0]["error"].is_null());
+    assert!(responses[0].get("signature").is_none());
+    assert!(responses[0].get("credentialId").is_none());
+}

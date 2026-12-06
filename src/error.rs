@@ -18,6 +18,10 @@ pub mod code {
     pub const INVALID_STATE: &str = "INVALID_STATE";
     /// No usable credential for the relying party.
     pub const NOT_ALLOWED: &str = "NOT_ALLOWED";
+    /// Several resident credentials exist and the caller must pick one.
+    pub const SELECTION_REQUIRED: &str = "SELECTION_REQUIRED";
+    /// The supplied PIN is wrong or empty for an encrypted store.
+    pub const INVALID_PIN: &str = "INVALID_PIN";
     /// Fresh biometric verification did not match.
     pub const USER_VERIFICATION_FAILED: &str = "USER_VERIFICATION_FAILED";
     /// The immurok daemon is missing, refused the peer or replied with an error.
@@ -50,6 +54,15 @@ pub enum Error {
     /// No credential usable for this request.
     #[error("not allowed: {0}")]
     NotAllowed(String),
+    /// Several resident credentials exist and the caller must pick one.
+    #[error("selection required")]
+    SelectionRequired,
+    /// The supplied PIN is wrong or empty for an encrypted store.
+    #[error("invalid PIN")]
+    InvalidPin,
+    /// Decryption failed: wrong PIN/key or tampered ciphertext.
+    #[error("decryption failed")]
+    DecryptionFailed,
     /// Fresh user verification failed.
     #[error("user verification failed")]
     UserVerificationFailed,
@@ -62,7 +75,7 @@ pub enum Error {
     /// Persistence failure.
     #[error("storage error: {0}")]
     StorageError(String),
-    /// Cryptographic failure.
+    /// Cryptographic failure (hashing, key encoding, at-rest age/Argon2id).
     #[error("crypto error: {0}")]
     CryptoError(String),
     /// Unexpected internal failure.
@@ -83,11 +96,13 @@ impl Error {
             Self::OriginNotAllowed(_) => code::ORIGIN_NOT_ALLOWED,
             Self::InvalidState(_) => code::INVALID_STATE,
             Self::NotAllowed(_) => code::NOT_ALLOWED,
+            Self::SelectionRequired => code::SELECTION_REQUIRED,
+            Self::InvalidPin => code::INVALID_PIN,
             Self::UserVerificationFailed => code::USER_VERIFICATION_FAILED,
             Self::DaemonUnavailable(_) => code::DAEMON_UNAVAILABLE,
             Self::VerifyTimeout => code::VERIFY_TIMEOUT,
             Self::StorageError(_) => code::STORAGE_ERROR,
-            Self::CryptoError(_) => code::CRYPTO_ERROR,
+            Self::CryptoError(_) | Self::DecryptionFailed => code::CRYPTO_ERROR,
             Self::HostInternal(_) | Self::Config(_) => code::HOST_INTERNAL,
         }
     }
@@ -112,6 +127,9 @@ impl Error {
             Self::OriginNotAllowed(_) => "origin not allowed",
             Self::InvalidState(_) => "invalid state",
             Self::NotAllowed(_) => "not allowed",
+            Self::SelectionRequired => "selection required",
+            Self::InvalidPin => "invalid PIN",
+            Self::DecryptionFailed => "decryption failed",
             Self::UserVerificationFailed => "user verification failed",
             Self::DaemonUnavailable(_) => "immurok daemon unavailable",
             Self::VerifyTimeout => "verification timed out",
@@ -158,6 +176,9 @@ mod tests {
             ),
             (Error::InvalidState("dup".into()), code::INVALID_STATE),
             (Error::NotAllowed("none".into()), code::NOT_ALLOWED),
+            (Error::SelectionRequired, code::SELECTION_REQUIRED),
+            (Error::InvalidPin, code::INVALID_PIN),
+            (Error::DecryptionFailed, code::CRYPTO_ERROR),
             (
                 Error::UserVerificationFailed,
                 code::USER_VERIFICATION_FAILED,

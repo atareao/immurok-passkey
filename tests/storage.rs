@@ -20,6 +20,8 @@ fn credential(rp: &str, id: &[u8], user: &str) -> NewCredential {
         user_id: user.as_bytes().to_vec(),
         user_name: user.to_owned(),
         private_key_der: vec![0x30, 0x01, 0x02],
+        discoverable: false,
+        user_display_name: String::new(),
     }
 }
 
@@ -384,4 +386,48 @@ fn resolves_database_path_with_expected_precedence() {
         Some(Path::new("/home/u/.local/share/immurok-passkey/credentials.db").to_path_buf())
     );
     assert_eq!(resolve_db_path(None, None, None), None);
+}
+
+/// Key material must never reach a `Debug` line: the DER is replaced by a
+/// marker while the rest of the row stays inspectable.
+#[test]
+fn debug_redacts_private_key_material() {
+    let new_credential = NewCredential {
+        credential_id: vec![0xaa; 32],
+        rp_id: RP.to_owned(),
+        rp_name: "Example".to_owned(),
+        user_id: b"alice".to_vec(),
+        user_name: "alice".to_owned(),
+        private_key_der: vec![0x30, 0x82, 0x01, 0x20, 0xde, 0xad, 0xbe, 0xef],
+        discoverable: true,
+        user_display_name: "Alice".to_owned(),
+    };
+    let rendered = format!("{new_credential:?}");
+    assert!(
+        rendered.contains("<redacted>"),
+        "no redaction marker: {rendered}"
+    );
+    for leaked in ["48, 130", "222, 173, 190, 239", "222"] {
+        assert!(
+            !rendered.contains(leaked),
+            "`{leaked}` leaks from the DER: {rendered}"
+        );
+    }
+    assert!(rendered.contains("auth.example"), "metadata stays visible");
+    assert!(rendered.contains("alice"));
+
+    let store = CredentialStore::open_in_memory().expect("store");
+    store.insert(new_credential).expect("insert");
+    let UniqueCredential::Only(stored) = store.find_unique_for_rp(RP).expect("only") else {
+        panic!("expected a single credential");
+    };
+    let rendered = format!("{stored:?}");
+    assert!(rendered.contains("<redacted>"), "no marker: {rendered}");
+    for leaked in ["48, 130", "222, 173, 190, 239", "222"] {
+        assert!(
+            !rendered.contains(leaked),
+            "`{leaked}` leaks from the stored key: {rendered}"
+        );
+    }
+    assert!(rendered.contains("sign_count"));
 }

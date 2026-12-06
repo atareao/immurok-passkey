@@ -4,6 +4,7 @@
 //! The crate is split into small, independently testable pieces:
 //!
 //! - [`config`]: local policy (allowed RP IDs, origins, timeouts).
+//! - [`crypto`]: PIN-derived at-rest encryption (Argon2id + age).
 //! - [`error`]: typed errors and stable wire codes.
 //! - [`ipc`]: native messaging framing and the daemon client.
 //! - [`storage`]: the SQLite credential database.
@@ -15,6 +16,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod crypto;
 pub mod error;
 pub mod ipc;
 pub mod storage;
@@ -31,13 +33,20 @@ use crate::ipc::immurok::DaemonClient;
 use crate::ipc::native_msg::{MAX_MESSAGE_LEN, read_frame, write_frame};
 use crate::storage::sqlite::CredentialStore;
 use crate::webauthn::flow::{self, Verifier};
-use crate::webauthn::types::{NativeResponse, parse_request};
+use crate::webauthn::types::{NativeRequest, NativeResponse, parse_request};
 
 /// Runs the native messaging host loop until stdin reaches EOF.
 ///
 /// The credentials database is opened once at start-up. If it cannot be
-/// opened, the host keeps serving frames and answers every valid request with
-/// `STORAGE_ERROR` instead of aborting.
+/// opened, the host keeps serving frames and answers every valid request that
+/// needs storage with `STORAGE_ERROR` instead of aborting (`cancel` is a
+/// storage-independent no-op and still succeeds).
+///
+/// An encrypted (schema v2) database is opened *locked*: each frame that needs
+/// the master key carries its own `pin`, and [`flow::handle`] derives a fresh
+/// `PinSession` with [`CredentialStore::unlock`] for that request only. The key
+/// is never cached on the store between frames. A cleartext (v1) database keeps
+/// working without a PIN, preserving the Phase 1 bridge.
 ///
 /// `caller` is the positional argument injected by the browser (Chrome origin
 /// or Firefox extension ID); it is only enforced when `allowed_extension_origins`
@@ -131,11 +140,13 @@ pub fn run_host_with_deps<R: Read, W: Write>(
             Ok(()) => match parsed {
                 Ok(request) => {
                     debug!(action = request.action_name(), "request accepted");
-                    let request_id = request.id().to_owned();
-                    match store.as_deref_mut() {
-                        Some(store) => flow::handle(config, store, verifier, request),
-                        None => NativeResponse::error(
-                            Some(request_id),
+                    match (request, store.as_deref_mut()) {
+                        // `cancel` is storage-independent: acknowledge it even
+                        // when no database could be opened.
+                        (NativeRequest::Cancel { id }, _) => NativeResponse::acknowledged(id),
+                        (request, Some(store)) => flow::handle(config, store, verifier, request),
+                        (request, None) => NativeResponse::error(
+                            Some(request.id().to_owned()),
                             &Error::StorageError(
                                 "credentials database is not available".to_owned(),
                             ),

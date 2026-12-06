@@ -149,6 +149,8 @@ fn seed_credential(store: &CredentialStore, rp: &str, id: &[u8], user: &str) {
             user_id: user.as_bytes().to_vec(),
             user_name: user.to_owned(),
             private_key_der: vec![0x30, 0x01, 0x02],
+            discoverable: false,
+            user_display_name: String::new(),
         })
         .expect("seed credential");
 }
@@ -264,6 +266,8 @@ fn excluded_credential_fails_before_user_verification() {
             user_id: b"user".to_vec(),
             user_name: "alice".to_owned(),
             private_key_der: vec![0x30],
+            discoverable: false,
+            user_display_name: String::new(),
         })
         .expect("seed");
     let verifier = MockVerifier::new(Verification::Denied);
@@ -714,6 +718,8 @@ fn create_with_short_exclude_credentials_detects_duplicates() {
             user_id: b"user".to_vec(),
             user_name: "alice".to_owned(),
             private_key_der: vec![0x30],
+            discoverable: false,
+            user_display_name: String::new(),
         })
         .expect("seed");
     let verifier = MockVerifier::new(Verification::Verified);

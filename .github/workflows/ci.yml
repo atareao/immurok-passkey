@@ -36,8 +36,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Check JS files
         run: |
           node --check extension/*.js
+          node --check extension/scripts/*.mjs
       - name: Validate manifest
         run: jq -e . extension/manifest.json
+      - name: Unit tests (bridge + build)
+        run: node --test "extension/test/unit/**/*.test.js"
