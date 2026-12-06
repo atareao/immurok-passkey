@@ -423,9 +423,7 @@ struct WipedBase32(Vec<bech32::u5>);
 impl Drop for WipedBase32 {
     fn drop(&mut self) {
         if let Ok(zero) = bech32::u5::try_from_u8(0) {
-            for symbol in &mut self.0 {
-                *symbol = zero;
-            }
+            self.0.fill(zero);
         }
     }
 }
