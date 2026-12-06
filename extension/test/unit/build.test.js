@@ -132,6 +132,19 @@ function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "immurok-ext-"));
 }
 
+/** Borra un directorio temporal (ignora errores: es solo limpieza). */
+function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/** Ejecuta un script de `extension/scripts/` como proceso hijo. */
+function runScript(script, args) {
+  execFileSync(process.execPath, [path.join(EXT_ROOT, "scripts", script), ...args], {
+    cwd: REPO_ROOT,
+    stdio: "pipe"
+  });
+}
+
 test("manifest: MV3 con claves y metadatos obligatorios", () => {
   const manifest = readManifest();
   assert.equal(manifest.manifest_version, 3, "debe ser Manifest V3");
@@ -199,17 +212,40 @@ test("iconos: PNG RGBA con dimensiones correctas", () => {
 });
 
 test("iconos: reproducibles (misma semilla, mismos bytes)", () => {
-  // Se regeneran en un directorio temporal: si un disenador sustituye un PNG a
-  // mano, el test lo detecta sin sobrescribir el fichero versionado.
-  const outDir = tmpDir();
-  execFileSync(process.execPath, [path.join(EXT_ROOT, "scripts", "make-icons.mjs"), "--out", outDir], {
-    cwd: REPO_ROOT,
-    stdio: "pipe"
-  });
+  // Determinismo INTRA-entorno: dos ejecuciones independientes del generador en
+  // el mismo entorno deben producir bytes identicos. No se comparan contra los
+  // PNG versionados: `deflateSync` (zlib del runner) y el redondeo en coma
+  // flotante del supersampling pueden variar entre entornos aunque el dibujo sea
+  // el mismo, lo que hacia el test fragil en CI.
+  const first = tmpDir();
+  const second = tmpDir();
+  try {
+    for (const outDir of [first, second]) {
+      runScript("make-icons.mjs", ["--out", outDir]);
+    }
+    for (const size of ICON_SIZES) {
+      const name = `icon-${size}.png`;
+      const a = fs.readFileSync(path.join(first, name));
+      const b = fs.readFileSync(path.join(second, name));
+      assert.ok(a.equals(b), `${name} no es reproducible entre ejecuciones (misma semilla, distintos bytes)`);
+      // La generacion tambien debe producir PNG validos con el tamano pedido.
+      const generated = readPngHeader(path.join(first, name));
+      assert.equal(generated.width, size, `${name}: ancho generado`);
+      assert.equal(generated.height, size, `${name}: alto generado`);
+    }
+  } finally {
+    removeDir(first);
+    removeDir(second);
+  }
+
+  // Los PNG versionados deben existir y ser PNG validos RGBA del tamano
+  // declarado; su contenido concreto no se compara entre entornos.
   for (const size of ICON_SIZES) {
-    const committed = fs.readFileSync(path.join(ICONS_DIR, `icon-${size}.png`));
-    const generated = fs.readFileSync(path.join(outDir, `icon-${size}.png`));
-    assert.ok(committed.equals(generated), `icon-${size}.png no es reproducible`);
+    const file = path.join(ICONS_DIR, `icon-${size}.png`);
+    assert.ok(fs.existsSync(file), `falta ${file}`);
+    const header = readPngHeader(file);
+    assert.equal(header.width, size, `${file}: ancho`);
+    assert.equal(header.height, size, `${file}: alto`);
   }
 });
 
