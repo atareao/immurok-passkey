@@ -199,9 +199,40 @@ function assertPinNotInMain(env, pin) {
   assert.equal(serialized.includes(pin), false, "el PIN nunca debe viajar por window.postMessage");
 }
 
+function discoverableCalls(env) {
+  return env.runtime.messages.filter((message) => message.action === "discoverable");
+}
+
+/**
+ * Host con proveedor `pin`: el primer `discoverable` (sin PIN) se rechaza con
+ * `INVALID_PIN` y solo con PIN se resuelve la lista. Es el flujo que pide la
+ * contrasena; con keyring/TPM la lista llega sin PIN (ver el test dedicado).
+ */
+function pinProviderRespond(credentials, onGet) {
+  return (message, callback) => {
+    if (message.action === "discoverable") {
+      if (message.pin === null || message.pin === undefined) {
+        callback({ ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } });
+        return;
+      }
+      callback({ ok: true, credentials, totalCount: credentials.length });
+      return;
+    }
+    if (message.action === "get") {
+      onGet(message, callback);
+      return;
+    }
+    callback({ ok: true });
+  };
+}
+
 test("escenario 1+7: usernameless completo, PIN solo por runtime.sendMessage", async () => {
   const env = setupContent((message, callback) => {
     if (message.action === "discoverable") {
+      if (message.pin === null || message.pin === undefined) {
+        callback({ ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } });
+        return;
+      }
       callback({ ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 });
       return;
     }
@@ -220,14 +251,16 @@ test("escenario 1+7: usernameless completo, PIN solo por runtime.sendMessage", a
   });
 
   dispatchDiscoverable(env);
+  await flush();
   assert.ok(shadowRootOf(env), "el PinPrompt usa Shadow DOM");
   typePin(env, PIN);
   await flush();
 
-  const discoverableCall = env.runtime.messages.find((message) => message.action === "discoverable");
-  assert.ok(discoverableCall, "content pide discoverable al background");
-  assert.equal(discoverableCall.pin, PIN);
-  assert.equal(discoverableCall.origin, ORIGIN);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 2, "un discoverable sin PIN y otro con el PIN");
+  assert.equal(rounds[0].pin, null, "el primer round prueba el proveedor sin PIN");
+  assert.equal(rounds[1].pin, PIN);
+  assert.equal(rounds[1].origin, ORIGIN);
 
   const listbox = roleNodes(env, "listbox")[0];
   assert.ok(listbox, "el CredentialPicker debe renderizarse tras listar");
@@ -255,16 +288,75 @@ test("escenario 1+7: usernameless completo, PIN solo por runtime.sendMessage", a
   assertPinNotInMain(env, PIN);
 });
 
-test("escenario 2: CredentialPicker por teclado llega a Bob", async () => {
+test("keyring: discoverable sin PIN muestra el picker y no pide PIN", async () => {
   const env = setupContent((message, callback) => {
     if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A, CRED_B, CRED_C], totalCount: 3 });
+      // Proveedor keyring/TPM: resuelve la lista aunque no haya PIN.
+      callback({ ok: true, credentials: [CRED_A], totalCount: 1 });
       return;
     }
-    callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
+    if (message.action === "get") {
+      callback({
+        ok: true,
+        credentialId: message.credentialId,
+        authenticatorData: "YXV0aA",
+        signature: "c2ln",
+        userHandle: CRED_A.userHandle,
+        signCount: 1
+      });
+      return;
+    }
+    callback({ ok: false, error: { code: "UNEXPECTED", message: "accion inesperada" } });
   });
 
+  dispatchDiscoverable(env, "req-keyring");
+  await flush();
+
+  // (a) Sin proveedor `pin` no se pregunta nada al usuario.
+  assert.equal(passwordInput(env), null, "no se pide PIN con keyring/TPM");
+  assert.equal(overlayHosts(env).length, 1, "hay un unico overlay: el picker");
+
+  // (b) El picker se monta directamente con la credencial del host.
+  const picker = shadowRootOf(env);
+  assert.ok(picker, "el CredentialPicker se muestra sin pasar por el PinPrompt");
+  assert.match(picker.textContent, /alice/);
+  const options = roleNodes(env, "option");
+  assert.equal(options.length, 1);
+  assert.equal(options[0].getAttribute("aria-selected"), "true");
+
+  // (c) El round enviado al background fue sin PIN.
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 1, "un unico discoverable, sin reintento");
+  assert.equal(rounds[0].pin, null, "se lista sin PIN");
+  assert.equal(rounds[0].origin, ORIGIN);
+
+  // (d) Elegir firma con `get` y tampoco lleva PIN.
+  pressed(roleNodes(env, "listbox")[0], "Enter");
+  await flush();
+
+  const getCall = env.runtime.messages.find((message) => message.action === "get");
+  assert.ok(getCall, "content pide get con la credencial elegida");
+  assert.equal(getCall.credentialId, CRED_A.credentialId);
+  assert.equal(getCall.pin, null, "el get tampoco lleva PIN");
+  assert.equal(getCall.challenge, CHALLENGE);
+  assert.equal(getCall.rpId, "example.test");
+
+  const reply = replyFor(env, "req-keyring");
+  assert.equal(reply.ok, true);
+  assert.equal(reply.signature, "c2ln");
+  assert.equal(overlayHosts(env).length, 0, "el overlay se cierra tras firmar");
+  assertPinNotInMain(env, PIN);
+});
+
+test("escenario 2: CredentialPicker por teclado llega a Bob", async () => {
+  const env = setupContent(
+    pinProviderRespond([CRED_A, CRED_B, CRED_C], (message, callback) => {
+      callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
+    })
+  );
+
   dispatchDiscoverable(env, "req-kbd");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -283,15 +375,10 @@ test("escenario 2: CredentialPicker por teclado llega a Bob", async () => {
 });
 
 test("escenario 3: lista vacia muestra el mensaje y solo Cancelar", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [], totalCount: 0 });
-      return;
-    }
-    callback({ ok: true });
-  });
+  const env = setupContent(pinProviderRespond([], (message, callback) => callback({ ok: true })));
 
   dispatchDiscoverable(env, "req-empty");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -310,15 +397,25 @@ test("escenario 3: lista vacia muestra el mensaje y solo Cancelar", async () => 
 });
 
 test("escenario 4: PIN de 3 digitos se rechaza sin llamar al host", async () => {
-  const env = setupContent(() => {
+  const env = setupContent((message, callback) => {
+    if (message.action === "discoverable" && (message.pin === null || message.pin === undefined)) {
+      callback({ ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } });
+      return;
+    }
     throw new Error("no debe llamarse al background con un PIN invalido");
   });
 
   dispatchDiscoverable(env, "req-short");
+  await flush();
+  assert.ok(passwordInput(env), "el PinPrompt se abre tras el primer round sin PIN");
+
   typePin(env, "123");
   await flush();
 
-  assert.equal(env.runtime.messages.length, 0);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 1, "el PIN corto no se reenvia al host");
+  assert.equal(rounds[0].pin, null, "el unico envio es el round inicial sin PIN");
+  assert.equal(JSON.stringify(env.runtime.messages).includes("123"), false, "el PIN corto no sale del content");
   assert.match(overlayText(env), /El PIN debe tener al menos 4 d/);
   assert.ok(passwordInput(env), "el PinPrompt sigue abierto");
 });
@@ -333,6 +430,7 @@ test("escenario 5: PIN incorrecto reintenta y al tercer fallo cancela", async ()
   });
 
   dispatchDiscoverable(env, "req-pin");
+  await flush();
   typePin(env, "9999");
   await flush();
   assert.match(overlayText(env), /PIN incorrecto/);
@@ -343,7 +441,10 @@ test("escenario 5: PIN incorrecto reintenta y al tercer fallo cancela", async ()
   typePin(env, "9999");
   await flush();
 
-  assert.equal(env.runtime.messages.filter((message) => message.action === "discoverable").length, 3);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 4, "un round sin PIN y tres con PIN");
+  assert.equal(rounds[0].pin, null, "el primer round va sin PIN");
+  assert.equal(rounds.filter((message) => message.pin === "9999").length, 3);
   assert.equal(overlayHosts(env).length, 0, "al tercer fallo se cierra");
   assert.equal(env.runtime.messages.some((message) => message.action === "cancel"), true);
   // Menor #6: agotar intentos es un PIN incorrecto, no una cancelacion.
@@ -353,11 +454,17 @@ test("escenario 5: PIN incorrecto reintenta y al tercer fallo cancela", async ()
 
 test("escenario 6: Esc en el PinPrompt cancela y limpia", async () => {
   const env = setupContent((message, callback) => {
+    if (message.action === "discoverable" && (message.pin === null || message.pin === undefined)) {
+      callback({ ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } });
+      return;
+    }
     callback({ ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 });
   });
 
   dispatchDiscoverable(env, "req-cancel");
+  await flush();
   const input = passwordInput(env);
+  assert.ok(input, "el PinPrompt esta abierto");
   pressed(input, "Escape");
   await flush();
 
@@ -366,20 +473,17 @@ test("escenario 6: Esc en el PinPrompt cancela y limpia", async () => {
   assert.equal(cancelCall.origin, ORIGIN);
   assert.equal(replyFor(env, "req-cancel").error.code, "CANCELLED");
   assert.equal(overlayHosts(env).length, 0);
-  assert.equal(env.runtime.messages.some((message) => message.action === "discoverable"), false);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 1, "solo el round inicial, sin PIN");
+  assert.equal(rounds[0].pin, null, "Esc cancela antes de enviar ningun PIN");
   assertPinNotInMain(env, PIN);
 });
 
 test("escenario 6: Esc en el CredentialPicker cancela", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 });
-      return;
-    }
-    callback({ ok: true });
-  });
+  const env = setupContent(pinProviderRespond([CRED_A, CRED_B], (message, callback) => callback({ ok: true })));
 
   dispatchDiscoverable(env, "req-cancel-2");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -394,15 +498,14 @@ test("escenario 6: Esc en el CredentialPicker cancela", async () => {
 });
 
 test("escenario 8: accesibilidad y foco atrapado en los overlays", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 });
-      return;
-    }
-    callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
-  });
+  const env = setupContent(
+    pinProviderRespond([CRED_A, CRED_B], (message, callback) => {
+      callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
+    })
+  );
 
   dispatchDiscoverable(env, "req-a11y");
+  await flush();
 
   const describedBy = passwordInput(env).getAttribute("aria-describedby");
   assert.ok(describedBy && describedBy.includes("immurok-pin-error"));
@@ -460,15 +563,14 @@ function pressAll(input, key) {
 }
 
 test("bloqueante 1: ningun evento del PIN sale del shadow root hacia document", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 });
-      return;
-    }
-    callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
-  });
+  const env = setupContent(
+    pinProviderRespond([CRED_A, CRED_B], (message, callback) => {
+      callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
+    })
+  );
 
   dispatchDiscoverable(env, "req-leak");
+  await flush();
   const input = passwordInput(env);
   assert.ok(input, "el PinPrompt esta abierto");
 
@@ -499,17 +601,25 @@ test("bloqueante 1: ningun evento del PIN sale del shadow root hacia document", 
   input.value = PIN;
   pressed(input, "Enter");
   await flush();
-  assert.equal(env.runtime.messages.some((message) => message.action === "discoverable"), true);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 2, "un round sin PIN y otro con el PIN");
+  assert.equal(rounds[1].pin, PIN);
   assertPinNotInMain(env, PIN);
 });
 
 test("bloqueante 1: los eventos de composicion tampoco llegan a document", async () => {
   const env = setupContent((message, callback) => {
+    if (message.action === "discoverable" && (message.pin === null || message.pin === undefined)) {
+      callback({ ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } });
+      return;
+    }
     callback({ ok: true, credentials: [], totalCount: 0 });
   });
 
   dispatchDiscoverable(env, "req-compose");
+  await flush();
   const input = passwordInput(env);
+  assert.ok(input, "el PinPrompt esta abierto");
   const seen = [];
   installPageKeylogger(env.page.window, "window", seen);
   installPageKeylogger(env.document, "document", seen);
@@ -523,19 +633,14 @@ test("bloqueante 1: los eventos de composicion tampoco llegan a document", async
 });
 
 test("bloqueante 2: INVALID_PIN en get reabre el PinPrompt y al 3er fallo cancela con INVALID_PIN", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 });
-      return;
-    }
-    if (message.action === "get") {
+  const env = setupContent(
+    pinProviderRespond([CRED_A, CRED_B], (message, callback) => {
       callback({ ok: false, error: { code: "INVALID_PIN", message: "PIN incorrecto" } });
-      return;
-    }
-    callback({ ok: true });
-  });
+    })
+  );
 
   dispatchDiscoverable(env, "req-retry");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -569,15 +674,14 @@ test("bloqueante 2: INVALID_PIN en get reabre el PinPrompt y al 3er fallo cancel
 
 test("bloqueante 2: none de los reintentos firma con nodos desconectados", async () => {
   // El get usernameless solo debe dispararse desde una vista viva.
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A], totalCount: 1 });
-      return;
-    }
-    callback({ ok: false, error: { code: "INVALID_PIN", message: "PIN incorrecto" } });
-  });
+  const env = setupContent(
+    pinProviderRespond([CRED_A], (message, callback) => {
+      callback({ ok: false, error: { code: "INVALID_PIN", message: "PIN incorrecto" } });
+    })
+  );
 
   dispatchDiscoverable(env, "req-retry-nodes");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -591,13 +695,18 @@ test("bloqueante 2: none de los reintentos firma con nodos desconectados", async
   prompt.value = PIN;
   pressed(prompt, "Enter");
   await flush();
-  const discoverableCalls = env.runtime.messages.filter((message) => message.action === "discoverable");
-  assert.equal(discoverableCalls.length, 2, "el reintento vuelve a listar con el PIN nuevo");
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 3, "round sin PIN, round con PIN y reintento con el PIN nuevo");
+  assert.equal(rounds[0].pin, null);
+  assert.equal(rounds[2].pin, PIN, "el reintento vuelve a listar con el PIN nuevo");
 });
 
 test("mayor 3: con browser.* (promesas) la respuesta llega sin callback", async () => {
   const env = setupContentPromise((message) => {
     if (message.action === "discoverable") {
+      if (message.pin === null || message.pin === undefined) {
+        return { ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } };
+      }
       return { ok: true, credentials: [CRED_A, CRED_B], totalCount: 2 };
     }
     return {
@@ -609,10 +718,13 @@ test("mayor 3: con browser.* (promesas) la respuesta llega sin callback", async 
   });
 
   dispatchDiscoverable(env, "req-ff");
+  await flush();
   typePin(env, PIN);
   await flush();
 
-  assert.equal(env.runtime.messages.some((message) => message.action === "discoverable"), true);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 2, "un round sin PIN y otro con el PIN");
+  assert.equal(rounds[1].pin, PIN);
   assert.equal(roleNodes(env, "listbox").length, 1, "el picker aparece con la lista promise-based");
 
   pressed(roleNodes(env, "listbox")[0], "Enter");
@@ -625,9 +737,10 @@ test("mayor 3: con browser.* el rechazo se reporta como HOST_UNAVAILABLE", async
   const env = setupContentPromise(() => Promise.reject(new Error("host caido")));
 
   dispatchDiscoverable(env, "req-ff-err");
-  typePin(env, PIN);
   await flush();
 
+  assert.equal(passwordInput(env), null, "un rechazo del host no abre el PinPrompt");
+  assert.equal(discoverableCalls(env).length, 1, "una unica llamada, sin reintento");
   const reply = replyFor(env, "req-ff-err");
   assert.equal(reply.ok, false);
   assert.equal(reply.error.code, "HOST_UNAVAILABLE");
@@ -725,15 +838,14 @@ test("mayor 5: rpId padre del host (sufijo registrable) si se acepta", async () 
 });
 
 test("menor 7: con una sola credencial se muestra igualmente el CredentialPicker", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A], totalCount: 1 });
-      return;
-    }
-    callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
-  });
+  const env = setupContent(
+    pinProviderRespond([CRED_A], (message, callback) => {
+      callback({ ok: true, credentialId: message.credentialId, authenticatorData: "YXV0aA", signature: "c2ln" });
+    })
+  );
 
   dispatchDiscoverable(env, "req-single");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -976,30 +1088,28 @@ test("m7: UNLOCK_UNAVAILABLE en discoverable -> aviso, sin PinPrompt y sin reint
   });
 
   dispatchDiscoverable(env, "req-unlock");
-  assert.ok(passwordInput(env), "el PIN se pide antes de hablar con el host");
-
-  typePin(env, PIN);
   await flush();
 
   assertUnlockNotice(env);
+  const rounds = discoverableCalls(env);
+  assert.equal(rounds.length, 1, "no reintenta");
+  assert.equal(rounds[0].pin, null, "el aviso llega en el primer round, sin PIN");
+  assert.equal(env.runtime.messages.some((message) => message.action === "get"), false, "no firma sin material");
   const reply = replyFor(env, "req-unlock");
   assert.equal(reply.ok, false);
   assert.equal(reply.error.code, "UNLOCK_UNAVAILABLE", "el rejection final es NotAllowedError en inject");
-  assert.equal(env.runtime.messages.filter((message) => message.action === "discoverable").length, 1, "no reintenta");
-  assert.equal(env.runtime.messages.some((message) => message.action === "get"), false, "no firma sin material");
   assertPinNotInMain(env, PIN);
 });
 
 test("m7: UNLOCK_UNAVAILABLE en el get del picker -> aviso y rechazo", async () => {
-  const env = setupContent((message, callback) => {
-    if (message.action === "discoverable") {
-      callback({ ok: true, credentials: [CRED_A], totalCount: 1 });
-      return;
-    }
-    callback({ ok: false, error: { code: "UNLOCK_UNAVAILABLE", message: "TPM ausente" } });
-  });
+  const env = setupContent(
+    pinProviderRespond([CRED_A], (message, callback) => {
+      callback({ ok: false, error: { code: "UNLOCK_UNAVAILABLE", message: "TPM ausente" } });
+    })
+  );
 
   dispatchDiscoverable(env, "req-unlock-picker");
+  await flush();
   typePin(env, PIN);
   await flush();
 
@@ -1008,7 +1118,11 @@ test("m7: UNLOCK_UNAVAILABLE en el get del picker -> aviso y rechazo", async () 
 
   assertUnlockNotice(env);
   assert.equal(replyFor(env, "req-unlock-picker").error.code, "UNLOCK_UNAVAILABLE");
-  assert.equal(env.runtime.messages.filter((message) => message.action === "discoverable").length, 1, "sin PIN-retry");
+  assert.equal(
+    discoverableCalls(env).length,
+    2,
+    "sin PIN-retry: el aviso no vuelve a listar tras el fallo"
+  );
   assert.equal(env.runtime.messages.filter((message) => message.action === "get").length, 1);
 });
 
