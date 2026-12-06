@@ -1091,6 +1091,12 @@
           }
           const code = response && response.error ? response.error.code : "HOST_ERROR";
           if (code === "INVALID_PIN") {
+            if (session.pin === null) {
+              // Store cifrado con proveedor `pin`: se pide el PIN sin contar un
+              // intento. Con keyring/TPM nunca se llega aqui (el host resuelve sin PIN).
+              showPin("");
+              return;
+            }
             retryPin("PIN incorrecto.");
             return;
           }
@@ -1118,7 +1124,7 @@
       }
     };
 
-    showPin();
+    listDiscoverable(null);
   }
 
   /* ------------------------------------------------------------------ *
