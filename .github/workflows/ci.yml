@@ -25,10 +25,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
-      - name: Install TPM2 headers
+      - name: Install native dependencies (TPM2 + D-Bus)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libtss2-dev pkg-config
+          sudo apt-get install -y libtss2-dev libdbus-1-dev pkg-config
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint code

@@ -37,20 +37,24 @@ Invariantes:
 
 ## Requisitos de compilación y de ejecución
 
-`tss-esapi` enlaza `libtss2` (TSS 2.0):
+Compilar requiere dos bibliotecas nativas, detectadas ambas por `pkg-config`
+(`tss2-esys` para el proveedor `tpm2` y `dbus-1` para el proveedor `keyring`,
+este último vía `keyring` → `dbus-secret-service` → `dbus` → `libdbus-sys`):
 
 | Distribución | Paquete |
 |---|---|
-| Arch | `sudo pacman -S tpm2-tss` |
-| Debian/Ubuntu | `sudo apt install libtss2-dev pkg-config` |
+| Arch | `sudo pacman -S tpm2-tss dbus pkgconf` |
+| Debian/Ubuntu | `sudo apt install libtss2-dev libdbus-1-dev pkg-config` |
 
-La CI de `.github/workflows/ci.yml` instala `libtss2-dev` y `pkg-config` antes
-de compilar.
+La CI de `.github/workflows/ci.yml` instala `libtss2-dev`, `libdbus-1-dev` y
+`pkg-config` antes de compilar.
 
-El enlazado es **dinámico**: `libtss2-esys` tiene que estar presente también en
-el host donde corre el binario. Sin ella, el proceso no arranca, aunque uses
-`pin` o `keyring` (el cargador falla antes que cualquier código). Un feature de
-cargo `tpm2` que haga opcional el proveedor queda como follow-up.
+El enlazado de `libtss2` es **dinámico**: `libtss2-esys` tiene que estar presente
+también en el host donde corre el binario. Sin ella, el proceso no arranca,
+aunque uses `pin` o `keyring` (el cargador falla antes que cualquier código). Un
+feature de cargo `tpm2` que haga opcional el proveedor queda como follow-up. Lo
+mismo vale para `libdbus-1`: sin ella, el proveedor `keyring` no puede abrir el
+Secret Service.
 
 ## Ventana de crash al cambiar de proveedor
 

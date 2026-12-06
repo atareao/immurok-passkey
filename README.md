@@ -40,13 +40,17 @@ antes de reenviar y el host ata `origin` ↔ `rpId` contra su allowlist.
   `pam.sock` rechaza clientes sin sesión o sin ser el owner registrado).
 - Chrome, Chromium, Brave o Vivaldi ≥121; Firefox ≥128.
 - Rust 1.85 o superior (edition 2024) para compilar.
-- Cabeceras y librería de TSS 2.0: `tss-esapi` enlaza `libtss2` en build y en
-  tiempo de ejecución.
-  - Arch: `sudo pacman -S tpm2-tss`
-  - Debian/Ubuntu: `sudo apt install libtss2-dev pkg-config`
-  - El enlace es dinámico: sin `libtss2` instalada el binario **no arranca**,
-    aunque uses `pin` o `keyring` (un feature de cargo `tpm2` opcional queda como
-    follow-up).
+- Dependencias nativas de compilación:
+  - TSS 2.0: `tss-esapi` enlaza `libtss2` en build y en tiempo de ejecución.
+  - D-Bus: `keyring` con `sync-secret-service` enlaza `libdbus-1` vía
+    `dbus-secret-service` → `dbus` → `libdbus-sys`, que resuelve `dbus-1` con
+    `pkg-config`.
+  - Arch: `sudo pacman -S tpm2-tss dbus pkgconf`
+  - Debian/Ubuntu: `sudo apt install libtss2-dev libdbus-1-dev pkg-config`
+  - Ambos enlaces son dinámicos: sin `libtss2` instalada el binario **no
+    arranca**, aunque uses `pin` o `keyring` (un feature de cargo `tpm2`
+    opcional queda como follow-up). Sin `libdbus-1` el proveedor `keyring`
+    falla en tiempo de ejecución.
 - `sqlite3` no es necesario: `rusqlite` va con la librería embebida.
 
 ## Instalación
