@@ -6,7 +6,8 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use tracing::debug;
 
 use crate::error::{Error, ErrorPayload};
 
@@ -50,8 +51,11 @@ pub struct UserEntity {
 }
 
 fn default_credential_type() -> String {
-    "public-key".to_owned()
+    PUBLIC_KEY_CREDENTIAL_TYPE.to_owned()
 }
+
+/// The only credential type this bridge understands.
+const PUBLIC_KEY_CREDENTIAL_TYPE: &str = "public-key";
 
 /// A credential descriptor used by `allowCredentials` / `excludeCredentials`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -64,6 +68,68 @@ pub struct CredentialDescriptor {
     /// Optional transports advertised by the browser.
     #[serde(default)]
     pub transports: Vec<String>,
+}
+
+/// Accepted wire shapes for one credential reference.
+///
+/// Full WebAuthn clients — including this project's extension — send descriptor
+/// objects (`{ "type": "public-key", "id": … }`). The bare base64url string is
+/// accepted as well, for robustness against simpler callers. Both normalize to
+/// [`CredentialDescriptor`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum CredentialId {
+    /// `"<base64url>"`
+    Plain(String),
+    /// `{ "type": "public-key", "id": "<base64url>", "transports": [...] }`
+    Descriptor {
+        #[serde(rename = "type", default = "default_credential_type")]
+        kind: String,
+        id: String,
+        #[serde(default)]
+        transports: Vec<String>,
+    },
+}
+
+impl CredentialId {
+    fn into_descriptor(self) -> Result<CredentialDescriptor, String> {
+        match self {
+            Self::Plain(id) => Ok(CredentialDescriptor {
+                kind: default_credential_type(),
+                id,
+                transports: Vec::new(),
+            }),
+            Self::Descriptor {
+                kind,
+                id,
+                transports,
+            } if kind == PUBLIC_KEY_CREDENTIAL_TYPE => Ok(CredentialDescriptor {
+                kind,
+                id,
+                transports,
+            }),
+            Self::Descriptor { kind, .. } => Err(format!(
+                "unsupported credential type `{kind}`: only `{PUBLIC_KEY_CREDENTIAL_TYPE}` is accepted"
+            )),
+        }
+    }
+}
+
+/// Deserializes a credential list accepting both wire shapes.
+///
+/// Object entries whose `type` is not `public-key` are rejected here, before
+/// the flow ever sees the request (so the database is never touched).
+fn deserialize_credential_ids<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CredentialDescriptor>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let entries = Vec::<CredentialId>::deserialize(deserializer)?;
+    entries
+        .into_iter()
+        .map(|entry| entry.into_descriptor().map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// A `create` request.
@@ -80,7 +146,11 @@ pub struct CreateRequest {
     /// Base64url challenge, echoed byte for byte.
     pub challenge: String,
     /// Credentials the RP wants to exclude.
-    #[serde(default, rename = "excludeCredentials")]
+    #[serde(
+        default,
+        rename = "excludeCredentials",
+        deserialize_with = "deserialize_credential_ids"
+    )]
     pub exclude_credentials: Vec<CredentialDescriptor>,
     /// Optional user-verification preference (`preferred`, `required`, …).
     #[serde(default, rename = "userVerification")]
@@ -100,7 +170,11 @@ pub struct GetRequest {
     /// Base64url challenge, echoed byte for byte.
     pub challenge: String,
     /// Credentials the RP allows.
-    #[serde(default, rename = "allowCredentials")]
+    #[serde(
+        default,
+        rename = "allowCredentials",
+        deserialize_with = "deserialize_credential_ids"
+    )]
     pub allow_credentials: Vec<CredentialDescriptor>,
     /// Optional user-verification preference.
     #[serde(default, rename = "userVerification")]
@@ -145,6 +219,7 @@ pub fn parse_request(bytes: &[u8]) -> (Option<String>, Result<NativeRequest, Err
     let value: serde_json::Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(err) => {
+            debug!(error = %err, "native request is not valid JSON");
             return (
                 None,
                 Err(Error::InvalidRequest(format!("invalid JSON: {err}"))),
@@ -160,6 +235,10 @@ pub fn parse_request(bytes: &[u8]) -> (Option<String>, Result<NativeRequest, Err
     let action = match value.get("action").and_then(serde_json::Value::as_str) {
         Some(action) => action.to_owned(),
         None => {
+            debug!(
+                id = id.as_deref().unwrap_or("-"),
+                "missing string field `action`"
+            );
             return (
                 id,
                 Err(Error::InvalidRequest(
@@ -172,17 +251,24 @@ pub fn parse_request(bytes: &[u8]) -> (Option<String>, Result<NativeRequest, Err
     let parsed = match action.as_str() {
         "create" => serde_json::from_value::<CreateRequest>(value).map(NativeRequest::Create),
         "get" => serde_json::from_value::<GetRequest>(value).map(NativeRequest::Get),
-        other => return (id, Err(Error::UnsupportedAction(other.to_owned()))),
+        other => {
+            debug!(action = %other, "unsupported native action");
+            return (id, Err(Error::UnsupportedAction(other.to_owned())));
+        }
     };
 
     match parsed {
         Ok(request) => (id, Ok(request)),
-        Err(err) => (
-            id,
-            Err(Error::InvalidRequest(format!(
-                "invalid `{action}` request: {err}"
-            ))),
-        ),
+        Err(err) => {
+            // The detail is logged locally only; the wire payload stays generic.
+            debug!(action = %action, error = %err, "native request failed schema validation");
+            (
+                id,
+                Err(Error::InvalidRequest(format!(
+                    "invalid `{action}` request: {err}"
+                ))),
+            )
+        }
     }
 }
 
@@ -326,6 +412,135 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "id": "Y3JlZA" })).expect("descriptor");
         assert_eq!(descriptor.kind, "public-key");
         assert!(descriptor.transports.is_empty());
+    }
+
+    #[test]
+    fn credential_lists_accept_plain_base64url_strings() {
+        let payload = serde_json::json!({
+            "id": "req-7",
+            "action": "get",
+            "origin": "https://auth.example",
+            "rpId": "auth.example",
+            "challenge": "Y2hhbGxlbmdl",
+            "allowCredentials": ["YWJjZA", "ZGVmZw"],
+        });
+        let (id, parsed) = parse_request(payload.to_string().as_bytes());
+        assert_eq!(id.as_deref(), Some("req-7"));
+        let NativeRequest::Get(get) = parsed.expect("valid get") else {
+            panic!("expected get");
+        };
+        assert_eq!(get.allow_credentials.len(), 2);
+        assert_eq!(get.allow_credentials[0].id, "YWJjZA");
+        assert_eq!(get.allow_credentials[0].kind, "public-key");
+        assert!(get.allow_credentials[0].transports.is_empty());
+        assert_eq!(get.allow_credentials[1].id, "ZGVmZw");
+    }
+
+    #[test]
+    fn credential_lists_accept_full_descriptor_objects() {
+        let payload = serde_json::json!({
+            "id": "req-8",
+            "action": "create",
+            "origin": "https://auth.example",
+            "rp": { "id": "auth.example", "name": "Example" },
+            "user": { "id": "dXNlcg", "name": "alice", "displayName": "Alice" },
+            "challenge": "Y2hhbGxlbmdl",
+            "excludeCredentials": [
+                { "type": "public-key", "id": "YWJjZA", "transports": ["usb", "nfc"] },
+                { "type": "public-key", "id": "ZGVmZw" },
+            ],
+        });
+        let (_, parsed) = parse_request(payload.to_string().as_bytes());
+        let NativeRequest::Create(create) = parsed.expect("valid create") else {
+            panic!("expected create");
+        };
+        assert_eq!(create.exclude_credentials.len(), 2);
+        assert_eq!(create.exclude_credentials[0].transports, ["usb", "nfc"]);
+        assert_eq!(create.exclude_credentials[1].id, "ZGVmZw");
+        assert!(create.exclude_credentials[1].transports.is_empty());
+    }
+
+    #[test]
+    fn credential_lists_accept_mixed_shapes() {
+        let payload = serde_json::json!({
+            "id": "req-9",
+            "action": "get",
+            "origin": "https://auth.example",
+            "rpId": "auth.example",
+            "challenge": "Y2hhbGxlbmdl",
+            "allowCredentials": [
+                "YWJjZA",
+                { "type": "public-key", "id": "ZGVmZw", "transports": ["internal"] },
+            ],
+        });
+        let (_, parsed) = parse_request(payload.to_string().as_bytes());
+        let NativeRequest::Get(get) = parsed.expect("valid get") else {
+            panic!("expected get");
+        };
+        assert_eq!(get.allow_credentials.len(), 2);
+        assert_eq!(get.allow_credentials[0].id, "YWJjZA");
+        assert!(get.allow_credentials[0].transports.is_empty());
+        assert_eq!(get.allow_credentials[1].id, "ZGVmZw");
+        assert_eq!(get.allow_credentials[1].transports, ["internal"]);
+    }
+
+    #[test]
+    fn credential_lists_normalize_objects_without_type_to_public_key() {
+        let get_payload = serde_json::json!({
+            "id": "req-11",
+            "action": "get",
+            "origin": "https://auth.example",
+            "rpId": "auth.example",
+            "challenge": "Y2hhbGxlbmdl",
+            "allowCredentials": [{ "id": "YWJjZA" }],
+        });
+        let (_, parsed) = parse_request(get_payload.to_string().as_bytes());
+        let NativeRequest::Get(get) = parsed.expect("valid get") else {
+            panic!("expected get");
+        };
+        assert_eq!(get.allow_credentials.len(), 1);
+        assert_eq!(get.allow_credentials[0].kind, "public-key");
+        assert_eq!(get.allow_credentials[0].id, "YWJjZA");
+        assert!(get.allow_credentials[0].transports.is_empty());
+
+        let create_payload = serde_json::json!({
+            "id": "req-12",
+            "action": "create",
+            "origin": "https://auth.example",
+            "rp": { "id": "auth.example", "name": "Example" },
+            "user": { "id": "dXNlcg", "name": "alice", "displayName": "Alice" },
+            "challenge": "Y2hhbGxlbmdl",
+            "excludeCredentials": [{ "id": "ZGVmZw" }],
+        });
+        let (_, parsed) = parse_request(create_payload.to_string().as_bytes());
+        let NativeRequest::Create(create) = parsed.expect("valid create") else {
+            panic!("expected create");
+        };
+        assert_eq!(create.exclude_credentials.len(), 1);
+        assert_eq!(create.exclude_credentials[0].kind, "public-key");
+        assert_eq!(create.exclude_credentials[0].id, "ZGVmZw");
+    }
+
+    #[test]
+    fn non_public_key_descriptor_type_is_rejected() {
+        let payload = serde_json::json!({
+            "id": "req-10",
+            "action": "get",
+            "origin": "https://auth.example",
+            "rpId": "auth.example",
+            "challenge": "Y2hhbGxlbmdl",
+            "allowCredentials": [
+                { "type": "password", "id": "YWJjZA" },
+            ],
+        });
+        let (id, parsed) = parse_request(payload.to_string().as_bytes());
+        assert_eq!(id.as_deref(), Some("req-10"));
+        match parsed {
+            Err(Error::InvalidRequest(message)) => {
+                assert!(message.contains("public-key"), "unexpected: {message}");
+            }
+            other => panic!("expected INVALID_REQUEST, got {other:?}"),
+        }
     }
 
     #[test]

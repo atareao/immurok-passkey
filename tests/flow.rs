@@ -108,8 +108,49 @@ fn get_request(origin: &str, allow: &[Vec<u8>]) -> NativeRequest {
     }))
 }
 
+/// Builds a `get` using the short extension shape: a bare base64url id list.
+fn get_request_short(origin: &str, allow: &[Vec<u8>]) -> NativeRequest {
+    let allow_ids: Vec<String> = allow.iter().map(|id| b64u_encode(id)).collect();
+    parse(serde_json::json!({
+        "id": "req-get-short",
+        "action": "get",
+        "origin": origin,
+        "rpId": RP,
+        "challenge": CHALLENGE,
+        "allowCredentials": allow_ids,
+    }))
+}
+
+/// Builds a `create` using the short extension shape for exclusions.
+fn create_request_short_exclude(origin: &str, exclude: &[Vec<u8>]) -> NativeRequest {
+    let exclude_ids: Vec<String> = exclude.iter().map(|id| b64u_encode(id)).collect();
+    parse(serde_json::json!({
+        "id": "req-create-short",
+        "action": "create",
+        "origin": origin,
+        "rp": { "id": RP, "name": "Example" },
+        "user": { "id": "dXNlcg", "name": "alice", "displayName": "Alice" },
+        "challenge": CHALLENGE,
+        "excludeCredentials": exclude_ids,
+    }))
+}
+
 fn error_code(response: &NativeResponse) -> &str {
     response.error.as_ref().expect("error payload").code
+}
+
+/// Inserts a dummy credential directly, bypassing the WebAuthn flow.
+fn seed_credential(store: &CredentialStore, rp: &str, id: &[u8], user: &str) {
+    store
+        .insert(immurok_passkey::storage::sqlite::NewCredential {
+            credential_id: id.to_vec(),
+            rp_id: rp.to_owned(),
+            rp_name: format!("{rp} RP"),
+            user_id: user.as_bytes().to_vec(),
+            user_name: user.to_owned(),
+            private_key_der: vec![0x30, 0x01, 0x02],
+        })
+        .expect("seed credential");
 }
 
 fn response_data(response: &NativeResponse) -> &immurok_passkey::webauthn::types::ResponseData {
@@ -507,25 +548,203 @@ fn get_respects_allow_credentials_without_touching_the_verifier() {
 }
 
 #[test]
-fn get_with_empty_allow_credentials_is_not_allowed_even_with_a_stored_credential() {
+fn get_with_empty_allow_credentials_selects_the_only_credential() {
+    let config = config(true);
+    let mut store = CredentialStore::open_in_memory().expect("store");
+    let verifier = MockVerifier::new(Verification::Verified);
+    let created = handle(&config, &mut store, &verifier, create_request(ORIGIN, &[]));
+    assert!(created.ok, "create failed: {:?}", created.error);
+    let created_id = created_credential_id(&created);
+    assert_eq!(verifier.calls(), 1);
+
+    let response = handle(&config, &mut store, &verifier, get_request(ORIGIN, &[]));
+    assert!(response.ok, "get failed: {:?}", response.error);
+    assert_eq!(verifier.calls(), 2, "UV runs once for the assertion");
+    assert_eq!(
+        b64u_decode(response.credential_id.as_deref().expect("credential id")).expect("decode id"),
+        created_id,
+        "the only credential is selected"
+    );
+
+    let data = response_data(&response);
+    assert_eq!(
+        data.user_handle.as_deref(),
+        Some(b64u_encode(b"user").as_str())
+    );
+    let auth_data = b64u_decode(data.authenticator_data.as_deref().expect("authData"))
+        .expect("decode authData");
+    assert_eq!(auth_data.len(), 37);
+    assert_eq!(auth_data[32], 0x05, "UP + UV");
+    assert_eq!(&auth_data[33..37], &[0, 0, 0, 2], "counter incremented");
+
+    let client_data = b64u_decode(data.client_data_json.as_deref().expect("clientData"))
+        .expect("decode clientData");
+    let payload = immurok_passkey::webauthn::assertion::signing_payload(&auth_data, &client_data);
+    let signature = b64u_decode(data.signature.as_deref().expect("signature")).expect("decode sig");
+    let stored = store.find(RP, None).expect("find").expect("stored");
+    let keypair = CredentialKeypair::from_pkcs8_der(&stored.private_key_der).expect("keypair");
+    verify_der(keypair.verifying_key(), &payload, &signature).expect("signature verifies");
+
+    assert_eq!(store.list().expect("list")[0].sign_count, 2);
+}
+
+#[test]
+fn get_with_empty_allow_credentials_and_no_credential_is_not_allowed() {
+    let config = config(true);
+    let mut store = CredentialStore::open_in_memory().expect("store");
+    let verifier = MockVerifier::new(Verification::Verified);
+
+    let response = handle(&config, &mut store, &verifier, get_request(ORIGIN, &[]));
+    assert_eq!(error_code(&response), "NOT_ALLOWED");
+    assert_eq!(verifier.calls(), 0, "no credential means no UV");
+}
+
+#[test]
+fn get_with_empty_allow_credentials_uv_failures_leave_the_credential_untouched() {
+    for (result, expected) in [
+        (Verification::Denied, "USER_VERIFICATION_FAILED"),
+        (Verification::Timeout, "VERIFY_TIMEOUT"),
+    ] {
+        let config = config(true);
+        let mut store = CredentialStore::open_in_memory().expect("store");
+        let verifier = MockVerifier::new(Verification::Verified);
+        let created = handle(&config, &mut store, &verifier, create_request(ORIGIN, &[]));
+        assert!(created.ok, "create failed: {:?}", created.error);
+        assert!(
+            store.list().expect("list")[0].last_used_at.is_none(),
+            "registration does not stamp last_used_at"
+        );
+
+        verifier.set(result);
+        let response = handle(&config, &mut store, &verifier, get_request(ORIGIN, &[]));
+        assert_eq!(error_code(&response), expected);
+        assert!(
+            response.response.is_none(),
+            "no assertion payload on failure"
+        );
+
+        let listed = store.list().expect("list");
+        assert_eq!(listed[0].sign_count, 1, "counter must stay at 1");
+        assert!(
+            listed[0].last_used_at.is_none(),
+            "failed UV must not stamp last_used_at"
+        );
+        assert_eq!(verifier.calls(), 2, "create + the failed assertion");
+    }
+}
+
+#[test]
+fn get_with_empty_allow_credentials_and_two_credentials_is_ambiguous() {
+    let config = config(true);
+    let mut store = CredentialStore::open_in_memory().expect("store");
+    seed_credential(&store, RP, &[0xaa; 32], "alice");
+    seed_credential(&store, RP, &[0xbb; 32], "bob");
+    let verifier = MockVerifier::new(Verification::Verified);
+
+    let response = handle(&config, &mut store, &verifier, get_request(ORIGIN, &[]));
+    assert_eq!(error_code(&response), "NOT_ALLOWED");
+    assert_eq!(verifier.calls(), 0, "ambiguity never reaches UV");
+    for credential in store.list().expect("list") {
+        assert_eq!(credential.sign_count, 1, "counters are untouched");
+    }
+}
+
+#[test]
+fn get_with_empty_allow_credentials_ignores_credentials_of_other_rps() {
     let config = config(true);
     let mut store = CredentialStore::open_in_memory().expect("store");
     let verifier = MockVerifier::new(Verification::Verified);
     let created = handle(&config, &mut store, &verifier, create_request(ORIGIN, &[]));
     assert!(created.ok, "create failed: {:?}", created.error);
 
+    // A second credential for a different RP must not create ambiguity.
+    seed_credential(&store, "other.example", &[0xcc; 32], "carol");
+
     let response = handle(&config, &mut store, &verifier, get_request(ORIGIN, &[]));
+    assert!(response.ok, "get failed: {:?}", response.error);
+    assert_eq!(
+        response_data(&response).user_handle.as_deref(),
+        Some(b64u_encode(b"user").as_str())
+    );
+    assert_eq!(
+        store
+            .find(RP, None)
+            .expect("find")
+            .expect("stored")
+            .sign_count,
+        2
+    );
+}
+
+#[test]
+fn get_accepts_short_and_object_allow_credentials() {
+    for short in [true, false] {
+        let config = config(true);
+        let mut store = CredentialStore::open_in_memory().expect("store");
+        let verifier = MockVerifier::new(Verification::Verified);
+
+        let created = handle(&config, &mut store, &verifier, create_request(ORIGIN, &[]));
+        assert!(created.ok, "create failed: {:?}", created.error);
+        let credential_id = created_credential_id(&created);
+
+        let request = if short {
+            get_request_short(ORIGIN, std::slice::from_ref(&credential_id))
+        } else {
+            get_request(ORIGIN, std::slice::from_ref(&credential_id))
+        };
+        let response = handle(&config, &mut store, &verifier, request);
+        assert!(
+            response.ok,
+            "short={short} get failed: {:?}",
+            response.error
+        );
+        assert_eq!(store.list().expect("list")[0].sign_count, 2);
+    }
+}
+
+#[test]
+fn create_with_short_exclude_credentials_detects_duplicates() {
+    let config = config(true);
+    let mut store = CredentialStore::open_in_memory().expect("store");
+    store
+        .insert(immurok_passkey::storage::sqlite::NewCredential {
+            credential_id: vec![0xaa; 32],
+            rp_id: RP.to_owned(),
+            rp_name: "Example".to_owned(),
+            user_id: b"user".to_vec(),
+            user_name: "alice".to_owned(),
+            private_key_der: vec![0x30],
+        })
+        .expect("seed");
+    let verifier = MockVerifier::new(Verification::Verified);
+
+    let response = handle(
+        &config,
+        &mut store,
+        &verifier,
+        create_request_short_exclude(ORIGIN, &[vec![0xaa; 32]]),
+    );
+    assert_eq!(error_code(&response), "INVALID_STATE");
+    assert_eq!(verifier.calls(), 0, "duplicate check runs before UV");
+    assert_eq!(store.list().expect("list").len(), 1);
+}
+
+#[test]
+fn get_with_unknown_short_allow_id_is_still_not_allowed() {
+    let config = config(true);
+    let mut store = CredentialStore::open_in_memory().expect("store");
+    let verifier = MockVerifier::new(Verification::Verified);
+    let created = handle(&config, &mut store, &verifier, create_request(ORIGIN, &[]));
+    assert!(created.ok, "create failed: {:?}", created.error);
+
+    let response = handle(
+        &config,
+        &mut store,
+        &verifier,
+        get_request_short(ORIGIN, &[vec![0xee; 32]]),
+    );
     assert_eq!(error_code(&response), "NOT_ALLOWED");
-    assert_eq!(
-        verifier.calls(),
-        1,
-        "only the create gate ran; no UV for an empty allow list"
-    );
-    assert_eq!(
-        store.list().expect("list")[0].sign_count,
-        1,
-        "counter untouched"
-    );
+    assert_eq!(verifier.calls(), 1, "only the create gate ran");
 }
 
 #[test]

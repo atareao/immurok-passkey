@@ -71,9 +71,13 @@ fn main() -> ExitCode {
     }
 
     // Native host mode: the browser appends positional arguments (the calling
-    // extension origin/ID); ignore them for clap and validate them against the
-    // configured allowlist.
-    let caller = args.get(1).and_then(|arg| arg.to_str());
+    // extension origin/ID). Firefox also prepends the manifest path, so we
+    // detect and skip it: if the second argument looks like a JSON manifest
+    // path, the real caller is the third argument.
+    let raw_caller = args.get(1).and_then(|arg| arg.to_str());
+    let caller = raw_caller
+        .filter(|s| !(s.ends_with(".json") && s.contains('/')))
+        .or_else(|| args.get(2).and_then(|arg| arg.to_str()));
     let config = match Config::load() {
         Ok(config) => config,
         Err(err) => {

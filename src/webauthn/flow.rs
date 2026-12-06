@@ -5,12 +5,12 @@
 //! adapted through the [`Verifier`] trait, which owns a small current-thread
 //! Tokio runtime for each biometric gate.
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::config::Config;
 use crate::error::Error;
 use crate::ipc::immurok::{DaemonClient, Verification};
-use crate::storage::sqlite::{CredentialStore, NewCredential};
+use crate::storage::sqlite::{CredentialStore, NewCredential, UniqueCredential};
 use crate::webauthn::crypto::{COSE_ALG_ES256, CredentialKeypair, generate_credential_id};
 use crate::webauthn::types::{
     CreateRequest, GetRequest, NativeRequest, NativeResponse, ResponseData, b64u_decode,
@@ -164,22 +164,47 @@ fn get(
     config.validate_origin(&request.origin, &request.rp_id)?;
     validate_challenge(&request.challenge)?;
 
-    if request.allow_credentials.is_empty() {
-        return Err(Error::NotAllowed(
-            "allowCredentials is empty; discoverable credentials are not supported".to_owned(),
-        ));
-    }
-
-    let allow = decode_descriptors(
-        request
-            .allow_credentials
-            .iter()
-            .map(|descriptor| descriptor.id.as_str()),
-    )?;
-
-    let stored = store.find(&request.rp_id, Some(&allow))?.ok_or_else(|| {
-        Error::NotAllowed(format!("no credential stored for rpId `{}`", request.rp_id))
-    })?;
+    // D14: with no allow list the RP accepts a discoverable credential. Since
+    // credentials are non-resident, selection is only safe when exactly one
+    // credential exists for the rpId; otherwise the user would be guessed.
+    let stored = if request.allow_credentials.is_empty() {
+        let rp_id = request.rp_id.as_str();
+        match store.find_unique_for_rp(rp_id)? {
+            UniqueCredential::Only(credential) => {
+                debug!(
+                    rp_id = %rp_id,
+                    credential_id = %hex::encode(&credential.credential_id),
+                    "empty allowCredentials: selecting the only credential"
+                );
+                credential
+            }
+            UniqueCredential::None => {
+                debug!(rp_id = %rp_id, "empty allowCredentials: no credential stored");
+                return Err(Error::NotAllowed(format!(
+                    "no credential stored for rpId `{rp_id}`"
+                )));
+            }
+            UniqueCredential::Ambiguous => {
+                debug!(
+                    rp_id = %rp_id,
+                    "empty allowCredentials: multiple credentials, refusing to guess"
+                );
+                return Err(Error::NotAllowed(format!(
+                    "multiple credentials stored for rpId `{rp_id}`; refusing to guess"
+                )));
+            }
+        }
+    } else {
+        let allow = decode_descriptors(
+            request
+                .allow_credentials
+                .iter()
+                .map(|descriptor| descriptor.id.as_str()),
+        )?;
+        store.find(&request.rp_id, Some(&allow))?.ok_or_else(|| {
+            Error::NotAllowed(format!("no credential stored for rpId `{}`", request.rp_id))
+        })?
+    };
 
     // Authentication always requires a fresh biometric verification.
     require_verification(verifier)?;

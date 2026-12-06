@@ -7,7 +7,7 @@ use std::path::Path;
 
 use immurok_passkey::error::Error;
 use immurok_passkey::storage::sqlite::{
-    CredentialStore, NewCredential, Revocation, resolve_db_path,
+    CredentialStore, NewCredential, Revocation, UniqueCredential, resolve_db_path,
 };
 
 const RP: &str = "auth.example";
@@ -196,6 +196,75 @@ fn find_filters_by_allow_list() {
             .is_none()
     );
     assert!(store.find("other.example", None).expect("find").is_none());
+}
+
+#[test]
+fn find_unique_for_rp_reports_none_one_or_ambiguous() {
+    let store = CredentialStore::open_in_memory().expect("store");
+
+    assert!(matches!(
+        store.find_unique_for_rp(RP).expect("empty"),
+        UniqueCredential::None
+    ));
+
+    store
+        .insert(credential("other.example", &[0xcc; 32], "carol"))
+        .expect("insert other rp");
+    assert!(
+        matches!(
+            store.find_unique_for_rp(RP).expect("only other rp"),
+            UniqueCredential::None
+        ),
+        "credentials of another rpId must not count"
+    );
+
+    store
+        .insert(credential(RP, &[0xaa; 32], "alice"))
+        .expect("insert a");
+    let UniqueCredential::Only(found) = store.find_unique_for_rp(RP).expect("one") else {
+        panic!("expected exactly one credential");
+    };
+    assert_eq!(found.credential_id, vec![0xaa; 32]);
+    assert_eq!(found.user_id, b"alice");
+    assert_eq!(found.private_key_der, vec![0x30, 0x01, 0x02]);
+
+    store
+        .insert(credential(RP, &[0xbb; 32], "bob"))
+        .expect("insert b");
+    assert!(matches!(
+        store.find_unique_for_rp(RP).expect("two"),
+        UniqueCredential::Ambiguous
+    ));
+}
+
+#[test]
+fn find_unique_for_rp_returns_the_remaining_credential_after_revoking_the_other() {
+    let mut store = CredentialStore::open_in_memory().expect("store");
+    store
+        .insert(credential(RP, &[0xaa; 32], "alice"))
+        .expect("insert a");
+    store
+        .insert(credential(RP, &[0xbb; 32], "bob"))
+        .expect("insert b");
+
+    // Make `b` the most recently used, then remove `a`.
+    store.bump_sign_count(&[0xbb; 32]).expect("use b");
+    assert!(matches!(
+        store.revoke_prefix("aa").expect("revoke a"),
+        Revocation::Deleted { .. }
+    ));
+
+    let UniqueCredential::Only(found) = store.find_unique_for_rp(RP).expect("one left") else {
+        panic!("expected exactly one credential");
+    };
+    assert_eq!(
+        found.credential_id,
+        vec![0xbb; 32],
+        "most recently used wins"
+    );
+    assert_eq!(found.user_name, "bob");
+    assert_eq!(found.sign_count, 2, "sign_count survives selection");
+    assert_eq!(found.private_key_der, vec![0x30, 0x01, 0x02]);
 }
 
 #[test]

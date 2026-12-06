@@ -37,12 +37,24 @@ impl Sandbox {
         command
     }
 
-    fn chromium_manifest(&self) -> PathBuf {
+    fn chromium_manifest_in(&self, browser: &str) -> PathBuf {
         self.config
             .path()
-            .join("chromium")
+            .join(browser)
             .join("NativeMessagingHosts")
             .join(format!("{HOST_NAME}.json"))
+    }
+
+    fn chromium_manifest(&self) -> PathBuf {
+        self.chromium_manifest_in("chromium")
+    }
+
+    fn brave_manifest(&self) -> PathBuf {
+        self.chromium_manifest_in("BraveSoftware/Brave-Browser")
+    }
+
+    fn brave_origin_manifest(&self) -> PathBuf {
+        self.chromium_manifest_in("BraveSoftware/Brave-Origin")
     }
 
     fn firefox_manifest(&self) -> PathBuf {
@@ -95,6 +107,10 @@ fn new_credential(id: &[u8], user: &str) -> NewCredential {
 fn install_writes_both_manifests_and_is_idempotent() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.config.path().join("chromium")).expect("chromium root");
+    std::fs::create_dir_all(sandbox.config.path().join("BraveSoftware/Brave-Browser"))
+        .expect("brave root");
+    std::fs::create_dir_all(sandbox.config.path().join("BraveSoftware/Brave-Origin"))
+        .expect("brave origin root");
     std::fs::create_dir_all(sandbox.home.path().join(".mozilla")).expect("firefox root");
 
     let first = run(sandbox
@@ -126,10 +142,21 @@ fn install_writes_both_manifests_and_is_idempotent() {
         json!(["immurok-passkey@atareao.es"])
     );
 
+    // Brave Origin shares the Brave Browser manifest byte for byte.
+    let brave = std::fs::read(sandbox.brave_manifest()).expect("brave manifest");
+    let brave_origin =
+        std::fs::read(sandbox.brave_origin_manifest()).expect("brave origin manifest");
+    assert_eq!(brave_origin, brave, "Brave Origin mirrors Brave Browser");
+    assert_eq!(brave_origin, chromium_bytes);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for path in [sandbox.chromium_manifest(), sandbox.firefox_manifest()] {
+        for path in [
+            sandbox.chromium_manifest(),
+            sandbox.brave_origin_manifest(),
+            sandbox.firefox_manifest(),
+        ] {
             let mode = std::fs::metadata(&path)
                 .expect("metadata")
                 .permissions()
@@ -177,6 +204,31 @@ fn install_skips_absent_browsers_without_force() {
 }
 
 #[test]
+fn install_handles_brave_origin_without_brave_browser() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.config.path().join("BraveSoftware/Brave-Origin"))
+        .expect("brave origin root");
+
+    let output = run(sandbox
+        .command()
+        .args(["install", "--extension-id", CHROME_ID]));
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(sandbox.brave_origin_manifest()).expect("brave origin manifest"),
+    )
+    .expect("brave origin json");
+    assert_eq!(
+        manifest["allowed_origins"],
+        json!([format!("chrome-extension://{CHROME_ID}/")])
+    );
+    assert!(
+        !sandbox.brave_manifest().exists(),
+        "absent Brave Browser is skipped, not created"
+    );
+}
+
+#[test]
 fn install_force_creates_missing_browser_roots() {
     let sandbox = Sandbox::new();
 
@@ -185,6 +237,7 @@ fn install_force_creates_missing_browser_roots() {
         .args(["install", "--extension-id", CHROME_ID, "--force"]));
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert!(sandbox.chromium_manifest().exists());
+    assert!(sandbox.brave_origin_manifest().exists());
     assert!(sandbox.firefox_manifest().exists());
 }
 

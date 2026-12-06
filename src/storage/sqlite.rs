@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use tracing::debug;
 
 use crate::error::Error;
@@ -112,6 +112,47 @@ pub enum Revocation {
     },
     /// No credential matched.
     NotFound,
+}
+
+/// Outcome of selecting a discoverable credential for a relying party.
+///
+/// Used when a `get` arrives without `allowCredentials`: the bridge can only
+/// proceed when the choice is unambiguous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UniqueCredential {
+    /// Exactly one credential exists for the relying party.
+    Only(StoredCredential),
+    /// No credential exists for the relying party.
+    None,
+    /// Two or more credentials exist; the user cannot be inferred.
+    Ambiguous,
+}
+
+/// Raw columns shared by credential lookups.
+type RawCredential = (Vec<u8>, String, Vec<u8>, String, Vec<u8>, i64);
+
+fn read_raw_credential(row: &Row<'_>) -> rusqlite::Result<RawCredential> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn raw_into_stored(raw: RawCredential) -> Result<StoredCredential, Error> {
+    let (credential_id, rp_id, user_id, user_name, private_key_der, sign_count) = raw;
+    Ok(StoredCredential {
+        credential_id,
+        rp_id,
+        user_id,
+        user_name,
+        private_key_der,
+        sign_count: u32::try_from(sign_count)
+            .map_err(|_| Error::StorageError("stored sign_count is out of range".to_owned()))?,
+    })
 }
 
 /// Synchronous SQLite-backed credential store.
@@ -265,35 +306,56 @@ impl CredentialStore {
             .map_err(|err| Error::StorageError(format!("prepare credential lookup: {err}")))?;
 
         let found = statement
-            .query_row(params_from_iter(values), |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
+            .query_row(params_from_iter(values), read_raw_credential)
             .optional()
             .map_err(|err| Error::StorageError(format!("read credential: {err}")))?;
 
-        found
-            .map(
-                |(credential_id, rp_id, user_id, user_name, private_key_der, sign_count)| {
-                    Ok(StoredCredential {
-                        credential_id,
-                        rp_id,
-                        user_id,
-                        user_name,
-                        private_key_der,
-                        sign_count: u32::try_from(sign_count).map_err(|_| {
-                            Error::StorageError("stored sign_count is out of range".to_owned())
-                        })?,
-                    })
-                },
+        found.map(raw_into_stored).transpose()
+    }
+
+    /// Selects the sole credential for `rp_id`, if the choice is unambiguous.
+    ///
+    /// Reads at most two rows, using the same recency order as [`Self::find`]:
+    /// a single row means "use it", two rows mean "the user cannot be guessed"
+    /// and no row means "nothing registered".
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] on SQLite failures.
+    pub fn find_unique_for_rp(&self, rp_id: &str) -> Result<UniqueCredential, Error> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT credential_id, rp_id, user_id, user_name, private_key_der, sign_count \
+                 FROM credentials WHERE rp_id = ?1 \
+                 ORDER BY (last_used_at IS NULL) ASC, last_used_at DESC, created_at DESC LIMIT 2",
             )
-            .transpose()
+            .map_err(|err| {
+                Error::StorageError(format!("prepare unique credential lookup: {err}"))
+            })?;
+
+        let mut rows = statement
+            .query(params![rp_id])
+            .map_err(|err| Error::StorageError(format!("query unique credential: {err}")))?;
+
+        let mut found = Vec::with_capacity(2);
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| Error::StorageError(format!("read unique credential: {err}")))?
+        {
+            let raw = read_raw_credential(row)
+                .map_err(|err| Error::StorageError(format!("read unique credential: {err}")))?;
+            found.push(raw_into_stored(raw)?);
+            if found.len() == 2 {
+                break;
+            }
+        }
+
+        match found.len() {
+            0 => Ok(UniqueCredential::None),
+            1 => Ok(UniqueCredential::Only(found.remove(0))),
+            _ => Ok(UniqueCredential::Ambiguous),
+        }
     }
 
     /// Atomically increments `sign_count` and refreshes `last_used_at`.

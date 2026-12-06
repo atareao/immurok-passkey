@@ -24,6 +24,7 @@ const CHROMIUM_BROWSERS: &[&str] = &[
     "chromium",
     "google-chrome",
     "BraveSoftware/Brave-Browser",
+    "BraveSoftware/Brave-Origin",
     "vivaldi",
 ];
 
