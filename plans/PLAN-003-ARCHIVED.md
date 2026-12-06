@@ -37,3 +37,9 @@ Exponer el ciclo de vida del PIN desde la CLI, sin tocar el protocolo Native Mes
 - Unit + E2E en Rust; auditoría `rust-reviewer`.
 - E2E manual en Brave Origin: PIN en `create`, `INVALID_PIN` → PIN-retry, picker con varias
   residentes, rotación desde CLI y firma posterior.
+
+## Cierre
+
+Completado el 2026-12-06. PR #7 fusionado en `development` (commit `e603529`).
+E2E cifrado validado en Brave Origin sobre la BD real: 10 credenciales, 10 cifradas, 0 en claro.
+Verificación final: 267 tests Rust + 63 extensión; CI `rust` y `extension` en verde.
