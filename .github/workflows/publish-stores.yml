@@ -1,0 +1,144 @@
+name: Publish to stores
+
+# Publicacion manual a Chrome Web Store y Firefox AMO. NO se dispara solo:
+# se lanza a mano (workflow_dispatch). Los .zip se generan en el job.
+#
+# Secretos necesarios (Settings > Secrets and variables > Actions):
+#   Chrome Web Store:
+#     CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN, CWS_APP_ID
+#   Firefox AMO:
+#     AMO_JWT_ISSUER, AMO_JWT_SECRET
+#
+# Ver docs/publicacion-listing.md y docs/fase2-publicacion-stores.md
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Destino a publicar"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - chrome
+          - firefox
+
+concurrency:
+  group: publish-stores-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JS and manifest
+        run: |
+          node --check extension/inject.js
+          node --check extension/content.js
+          node --check extension/background.js
+          node --check extension/scripts/make-icons.mjs
+          node --check extension/scripts/zip.mjs
+          node --check extension/scripts/package.mjs
+          jq -e . extension/manifest.json >/dev/null
+      - name: Unit tests
+        run: node --test "extension/test/unit/**/*.test.js"
+      - name: Build icons and zips
+        run: |
+          node extension/scripts/make-icons.mjs
+          node extension/scripts/package.mjs
+          ls -la dist
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-zips
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  chrome:
+    needs: package
+    if: ${{ inputs.target == 'both' || inputs.target == 'chrome' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-zips
+          path: dist
+      - name: Upload and publish to Chrome Web Store
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_APP_ID: ${{ secrets.CWS_APP_ID }}
+        run: |
+          set -euo pipefail
+          for v in CWS_CLIENT_ID CWS_CLIENT_SECRET CWS_REFRESH_TOKEN CWS_APP_ID; do
+            if [ -z "$(printenv "$v")" ]; then echo "::error::falta el secreto $v"; exit 1; fi
+          done
+          version="$(jq -r .version extension/manifest.json)"
+          zip="dist/immurok-passkey-${version}.zip"
+          test -f "$zip"
+          token="$(curl -sS -X POST https://oauth2.googleapis.com/token \
+            -d client_id="$CWS_CLIENT_ID" \
+            -d client_secret="$CWS_CLIENT_SECRET" \
+            -d refresh_token="$CWS_REFRESH_TOKEN" \
+            -d grant_type=refresh_token | jq -r '.access_token // empty')"
+          test -n "$token" || { echo "::error::no se obtuvo access_token"; exit 1; }
+          echo "Subiendo $zip ..."
+          up="$(curl -sS -X PUT \
+            -H "Authorization: Bearer $token" \
+            -H "x-goog-api-version: 2" \
+            -T "$zip" \
+            "https://www.googleapis.com/upload/chromewebstore/v1.1/items/${CWS_APP_ID}?uploadType=media")"
+          echo "$up" | jq -e '.uploadState == "SUCCESS" or .uploadState == "IN_PROGRESS"' \
+            || { echo "::error::upload fallo: $up"; exit 1; }
+          echo "Publicando ..."
+          curl -sS -X POST \
+            -H "Authorization: Bearer $token" \
+            -H "x-goog-api-version: 2" \
+            "https://www.googleapis.com/chromewebstore/v1.1/items/${CWS_APP_ID}/publish"
+
+  firefox:
+    needs: package
+    if: ${{ inputs.target == 'both' || inputs.target == 'firefox' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-zips
+          path: dist
+      - name: Sign and submit to AMO (listed)
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          set -euo pipefail
+          test -n "${WEB_EXT_API_KEY:-}" || { echo "::error::falta AMO_JWT_ISSUER"; exit 1; }
+          test -n "${WEB_EXT_API_SECRET:-}" || { echo "::error::falta AMO_JWT_SECRET"; exit 1; }
+          version="$(jq -r .version extension/manifest.json)"
+          rm -rf build && mkdir -p build/firefox build/artifacts
+          unzip -o "dist/immurok-passkey-${version}-firefox.zip" -d build/firefox
+          npx --yes web-ext@latest sign \
+            --source-dir build/firefox \
+            --artifacts-dir build/artifacts \
+            --channel listed
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: amo-signed
+          path: build/artifacts/*.xpi
+          if-no-files-found: warn
+          retention-days: 7
