@@ -325,6 +325,38 @@ impl AgeEncryptor {
         Ok(std::mem::take(&mut *plaintext))
     }
 
+    /// Re-encrypts a [`RotationSet`] from this encryptor to `target`.
+    ///
+    /// Everything is decrypted before anything is rewritten, so a key that
+    /// cannot decrypt one blob leaves the whole set untouched. Neither
+    /// encryptor is mutated: the caller must persist the rewritten blobs first
+    /// and only then adopt the target key, avoiding a "new key, old disk" state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DecryptionFailed`] if this key cannot decrypt a blob
+    /// and [`Error::CryptoError`] when `target` cannot encrypt.
+    pub fn reencrypt_to(&self, target: &Self, set: RotationSet<'_>) -> Result<(), Error> {
+        let canary_plaintext = Zeroizing::new(self.decrypt(set.canary)?);
+        let mut plaintexts: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(set.credentials.len());
+        for blob in set.credentials.iter() {
+            plaintexts.push(Zeroizing::new(self.decrypt(blob)?));
+        }
+
+        // Prepare every replacement before committing any of them.
+        let new_canary = target.encrypt(canary_plaintext.as_slice())?;
+        let mut reencrypted = Vec::with_capacity(plaintexts.len());
+        for plaintext in &plaintexts {
+            reencrypted.push(target.encrypt(plaintext.as_slice())?);
+        }
+
+        *set.canary = new_canary;
+        for (target_slot, replacement) in set.credentials.iter_mut().zip(reencrypted) {
+            *target_slot = replacement;
+        }
+        Ok(())
+    }
+
     /// Re-encrypts the canary and every credential after a PIN change.
     ///
     /// Rotating the PIN does **not** change the Argon2 salt: the new master key
@@ -358,28 +390,10 @@ impl AgeEncryptor {
         let salt = self.salt;
         let old_master = Self::derive_master_key(old_pin, &salt, params)?;
         let old_encryptor = Self::from_master_key_with_salt(old_master, salt)?;
-
-        // Decrypt everything before rewriting anything.
-        let canary_plaintext = Zeroizing::new(old_encryptor.decrypt(set.canary)?);
-        let mut plaintexts: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(set.credentials.len());
-        for blob in set.credentials.iter() {
-            plaintexts.push(Zeroizing::new(old_encryptor.decrypt(blob)?));
-        }
-
         let new_master = Self::derive_master_key(new_pin, &salt, params)?;
         let new_encryptor = Self::from_master_key_with_salt(new_master, salt)?;
 
-        // Prepare every replacement before committing any of them.
-        let new_canary = new_encryptor.encrypt(canary_plaintext.as_slice())?;
-        let mut reencrypted = Vec::with_capacity(plaintexts.len());
-        for plaintext in &plaintexts {
-            reencrypted.push(new_encryptor.encrypt(plaintext.as_slice())?);
-        }
-
-        *set.canary = new_canary;
-        for (target, replacement) in set.credentials.iter_mut().zip(reencrypted) {
-            *target = replacement;
-        }
+        old_encryptor.reencrypt_to(&new_encryptor, set)?;
 
         Ok(new_encryptor)
     }
@@ -398,18 +412,32 @@ pub fn generate_salt() -> Result<[u8; SALT_LEN], Error> {
     Ok(salt)
 }
 
+/// Bech32 payload of a master key, wiped when dropped.
+///
+/// `bech32::u5` exposes no way to zero its private byte and does not implement
+/// `Zeroize`, so the payload cannot be held in a `Zeroizing`; this guard
+/// overwrites every symbol with zero instead of leaving the base32 form of the
+/// key on the heap.
+struct WipedBase32(Vec<bech32::u5>);
+
+impl Drop for WipedBase32 {
+    fn drop(&mut self) {
+        if let Ok(zero) = bech32::u5::try_from_u8(0) {
+            for symbol in &mut self.0 {
+                *symbol = zero;
+            }
+        }
+    }
+}
+
 /// Turns the raw master key bytes into an age X25519 identity.
 fn identity_from_master(master: &MasterKey) -> Result<age::x25519::Identity, Error> {
-    let mut encoded = bech32::encode(
-        AGE_SECRET_KEY_HRP,
-        master.as_bytes().to_base32(),
-        Variant::Bech32,
-    )
-    .map_err(|err| Error::CryptoError(format!("encode age identity: {err}")))?;
+    let payload = WipedBase32(master.as_bytes().to_base32());
+    let encoded = bech32::encode(AGE_SECRET_KEY_HRP, &payload.0, Variant::Bech32)
+        .map_err(|err| Error::CryptoError(format!("encode age identity: {err}")))?;
+    let encoded = Zeroizing::new(encoded);
 
-    let identity = encoded
+    encoded
         .parse::<age::x25519::Identity>()
-        .map_err(|_| Error::CryptoError("invalid age identity".to_owned()));
-    encoded.zeroize();
-    identity
+        .map_err(|_| Error::CryptoError("invalid age identity".to_owned()))
 }

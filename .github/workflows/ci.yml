@@ -25,6 +25,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install TPM2 headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtss2-dev pkg-config
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint code

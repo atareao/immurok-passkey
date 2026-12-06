@@ -176,6 +176,43 @@ test("escenario 6: cancelacion del usuario -> NotAllowedError (sin fallback)", a
   assert.equal(sandbox.nativeCalls.length, 0);
 });
 
+test("m7: UNLOCK_UNAVAILABLE en get -> NotAllowedError (sin fallback nativo)", async () => {
+  const sandbox = buildSandbox();
+  const promise = sandbox.credentials.get({ publicKey: { challenge: CHALLENGE, rpId: RP_ID, allowCredentials: [] } });
+  await tick();
+
+  sandbox.emit({
+    id: sandbox.lastRequest().id,
+    ok: false,
+    error: { code: "UNLOCK_UNAVAILABLE", message: "keyring bloqueado" }
+  });
+
+  await assert.rejects(promise, (error) => error.name === "NotAllowedError");
+  assert.equal(sandbox.nativeCalls.length, 0, "no se reabre el selector nativo para pedir otro PIN");
+});
+
+test("m7: UNLOCK_UNAVAILABLE en create -> NotAllowedError (sin fallback nativo)", async () => {
+  const sandbox = buildSandbox();
+  const promise = sandbox.credentials.create({
+    publicKey: {
+      challenge: CHALLENGE,
+      rp: { id: RP_ID, name: "Example" },
+      user: { id: new Uint8Array([9, 9]), name: "alice", displayName: "Alice" },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }]
+    }
+  });
+  await tick();
+
+  sandbox.emit({
+    id: sandbox.lastRequest().id,
+    ok: false,
+    error: { code: "UNLOCK_UNAVAILABLE", message: "keyring bloqueado" }
+  });
+
+  await assert.rejects(promise, (error) => error.name === "NotAllowedError");
+  assert.equal(sandbox.nativeCalls.length, 0, "no se crea una credencial nativa por error");
+});
+
 test("fase 1 intacta: allowCredentials poblado envia 'get' sin discoverable", async () => {
   const sandbox = buildSandbox();
   const promise = sandbox.credentials.get({

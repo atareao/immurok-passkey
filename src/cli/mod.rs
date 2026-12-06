@@ -3,6 +3,7 @@
 
 pub mod install;
 pub mod pin;
+pub mod unlock;
 
 use std::io::Write;
 

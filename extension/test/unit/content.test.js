@@ -949,3 +949,110 @@ test("fase 2: residentKey/userVerification invalidos -> INVALID_REQUEST", async 
   }
   assert.equal(env.runtime.messages.length, 0);
 });
+
+/* -------------------------------------------------------------------- *
+ * Fase 4 (M7): UNLOCK_UNAVAILABLE -> aviso accionable sin PinPrompt
+ * -------------------------------------------------------------------- */
+
+/** El aviso visible (no el error de PIN) es el unico nodo role=alert. */
+function unlockNotice(env) {
+  return roleNodes(env, "alert").find((node) => /No se pudo desbloquear el almac/.test(node.textContent));
+}
+
+function assertUnlockNotice(env) {
+  const notice = unlockNotice(env);
+  assert.ok(notice, "debe mostrarse un aviso accionable (role=alert)");
+  assert.match(
+    notice.textContent,
+    /No se pudo desbloquear el almacén \(keyring\/TPM no disponible\)\. Revisa tu llavero e inténtalo de nuevo\./
+  );
+  assert.equal(passwordInput(env), null, "no se abre ni se reutiliza el PinPrompt");
+  return notice;
+}
+
+test("m7: UNLOCK_UNAVAILABLE en discoverable -> aviso, sin PinPrompt y sin reintento", async () => {
+  const env = setupContent((message, callback) => {
+    callback({ ok: false, error: { code: "UNLOCK_UNAVAILABLE", message: "keyring bloqueado" } });
+  });
+
+  dispatchDiscoverable(env, "req-unlock");
+  assert.ok(passwordInput(env), "el PIN se pide antes de hablar con el host");
+
+  typePin(env, PIN);
+  await flush();
+
+  assertUnlockNotice(env);
+  const reply = replyFor(env, "req-unlock");
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, "UNLOCK_UNAVAILABLE", "el rejection final es NotAllowedError en inject");
+  assert.equal(env.runtime.messages.filter((message) => message.action === "discoverable").length, 1, "no reintenta");
+  assert.equal(env.runtime.messages.some((message) => message.action === "get"), false, "no firma sin material");
+  assertPinNotInMain(env, PIN);
+});
+
+test("m7: UNLOCK_UNAVAILABLE en el get del picker -> aviso y rechazo", async () => {
+  const env = setupContent((message, callback) => {
+    if (message.action === "discoverable") {
+      callback({ ok: true, credentials: [CRED_A], totalCount: 1 });
+      return;
+    }
+    callback({ ok: false, error: { code: "UNLOCK_UNAVAILABLE", message: "TPM ausente" } });
+  });
+
+  dispatchDiscoverable(env, "req-unlock-picker");
+  typePin(env, PIN);
+  await flush();
+
+  pressed(roleNodes(env, "listbox")[0], "Enter");
+  await flush();
+
+  assertUnlockNotice(env);
+  assert.equal(replyFor(env, "req-unlock-picker").error.code, "UNLOCK_UNAVAILABLE");
+  assert.equal(env.runtime.messages.filter((message) => message.action === "discoverable").length, 1, "sin PIN-retry");
+  assert.equal(env.runtime.messages.filter((message) => message.action === "get").length, 1);
+});
+
+test("m7: UNLOCK_UNAVAILABLE en create clasico -> aviso sin PIN-retry, cerrable", async () => {
+  const env = setupContent((message, callback) => {
+    callback({ ok: false, error: { code: "UNLOCK_UNAVAILABLE", message: "keyring bloqueado" } });
+  });
+
+  emitPayload(env, createPayload("req-unlock-create"));
+  await flush();
+
+  assert.equal(env.runtime.messages.length, 1, "solo el intento inicial: no reintenta");
+  assert.equal("pin" in env.runtime.messages[0], false, "nunca se envia PIN");
+  assertUnlockNotice(env);
+  assert.equal(replyFor(env, "req-unlock-create").error.code, "UNLOCK_UNAVAILABLE");
+
+  const dismiss = buttons(env).find((button) => button.getAttribute("aria-label") === "Cerrar aviso");
+  assert.ok(dismiss, "el aviso es accionable: tiene boton para cerrarlo");
+  dismiss.dispatchEvent(createEvent("click"));
+  await flush();
+  assert.equal(overlayHosts(env).length, 0, "el aviso se cierra sin dejar overlays colgados");
+  assert.equal(env.runtime.messages.filter((message) => message.action === "create").length, 1);
+});
+
+test("m7: INVALID_PIN sigue abriendo el PinPrompt y reintentando", async () => {
+  const env = setupContent((message, callback) => {
+    if (!message.pin) {
+      callback({ ok: false, error: { code: "INVALID_PIN", message: "Encrypted store" } });
+      return;
+    }
+    callback({ ok: true, credentialId: "Y3JlZC1h", clientDataJSON: "eyJ9", attestationObject: "AAE" });
+  });
+
+  emitPayload(env, createPayload("req-pin-regression"));
+  await flush();
+
+  assert.ok(passwordInput(env), "INVALID_PIN mantiene el flujo de PinPrompt");
+  assert.equal(unlockNotice(env), undefined, "INVALID_PIN no muestra el aviso de proveedor");
+
+  typePin(env, PIN);
+  await flush();
+
+  assert.equal(env.runtime.messages.length, 2, "reintenta la misma peticion con PIN");
+  assert.equal(env.runtime.messages[1].pin, PIN);
+  assert.equal(replyFor(env, "req-pin-regression").ok, true);
+  assert.equal(overlayHosts(env).length, 0);
+});

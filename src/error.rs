@@ -22,6 +22,8 @@ pub mod code {
     pub const SELECTION_REQUIRED: &str = "SELECTION_REQUIRED";
     /// The supplied PIN is wrong or empty for an encrypted store.
     pub const INVALID_PIN: &str = "INVALID_PIN";
+    /// The key material of the active unlock provider is not available.
+    pub const UNLOCK_UNAVAILABLE: &str = "UNLOCK_UNAVAILABLE";
     /// Fresh biometric verification did not match.
     pub const USER_VERIFICATION_FAILED: &str = "USER_VERIFICATION_FAILED";
     /// The immurok daemon is missing, refused the peer or replied with an error.
@@ -60,6 +62,10 @@ pub enum Error {
     /// The supplied PIN is wrong or empty for an encrypted store.
     #[error("invalid PIN")]
     InvalidPin,
+    /// The active unlock provider cannot supply its key (Secret Service down,
+    /// TPM absent, sealed blob from another machine).
+    #[error("unlock unavailable: {0}")]
+    UnlockUnavailable(String),
     /// Decryption failed: wrong PIN/key or tampered ciphertext.
     #[error("decryption failed")]
     DecryptionFailed,
@@ -98,6 +104,7 @@ impl Error {
             Self::NotAllowed(_) => code::NOT_ALLOWED,
             Self::SelectionRequired => code::SELECTION_REQUIRED,
             Self::InvalidPin => code::INVALID_PIN,
+            Self::UnlockUnavailable(_) => code::UNLOCK_UNAVAILABLE,
             Self::UserVerificationFailed => code::USER_VERIFICATION_FAILED,
             Self::DaemonUnavailable(_) => code::DAEMON_UNAVAILABLE,
             Self::VerifyTimeout => code::VERIFY_TIMEOUT,
@@ -129,6 +136,7 @@ impl Error {
             Self::NotAllowed(_) => "not allowed",
             Self::SelectionRequired => "selection required",
             Self::InvalidPin => "invalid PIN",
+            Self::UnlockUnavailable(_) => "unlock unavailable",
             Self::DecryptionFailed => "decryption failed",
             Self::UserVerificationFailed => "user verification failed",
             Self::DaemonUnavailable(_) => "immurok daemon unavailable",
@@ -178,6 +186,10 @@ mod tests {
             (Error::NotAllowed("none".into()), code::NOT_ALLOWED),
             (Error::SelectionRequired, code::SELECTION_REQUIRED),
             (Error::InvalidPin, code::INVALID_PIN),
+            (
+                Error::UnlockUnavailable("secret service down".into()),
+                code::UNLOCK_UNAVAILABLE,
+            ),
             (Error::DecryptionFailed, code::CRYPTO_ERROR),
             (
                 Error::UserVerificationFailed,

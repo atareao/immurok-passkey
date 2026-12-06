@@ -18,7 +18,7 @@ const MIN_PIN_LEN: usize = 4;
 /// Longest accepted PIN, in characters.
 const MAX_PIN_LEN: usize = 128;
 /// Schema version whose credentials are encrypted at rest.
-const SCHEMA_VERSION_ENCRYPTED: u32 = 2;
+pub(crate) const SCHEMA_VERSION_ENCRYPTED: u32 = 2;
 
 /// Writes the schema version and whether the store is encrypted at rest.
 ///

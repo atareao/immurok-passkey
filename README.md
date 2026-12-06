@@ -40,6 +40,13 @@ antes de reenviar y el host ata `origin` ↔ `rpId` contra su allowlist.
   `pam.sock` rechaza clientes sin sesión o sin ser el owner registrado).
 - Chrome, Chromium, Brave o Vivaldi ≥121; Firefox ≥128.
 - Rust 1.85 o superior (edition 2024) para compilar.
+- Cabeceras y librería de TSS 2.0: `tss-esapi` enlaza `libtss2` en build y en
+  tiempo de ejecución.
+  - Arch: `sudo pacman -S tpm2-tss`
+  - Debian/Ubuntu: `sudo apt install libtss2-dev pkg-config`
+  - El enlace es dinámico: sin `libtss2` instalada el binario **no arranca**,
+    aunque uses `pin` o `keyring` (un feature de cargo `tpm2` opcional queda como
+    follow-up).
 - `sqlite3` no es necesario: `rusqlite` va con la librería embebida.
 
 ## Instalación

@@ -11,8 +11,7 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::ipc::immurok::{DaemonClient, Verification};
 use crate::storage::sqlite::{
-    CredentialStore, DiscoverableEntry, NewCredential, PinSession, StoredCredential,
-    UniqueCredential,
+    CredentialStore, DiscoverableEntry, NewCredential, StoredCredential, UniqueCredential,
 };
 use crate::webauthn::crypto::{COSE_ALG_ES256, CredentialKeypair, generate_credential_id};
 use crate::webauthn::types::{
@@ -123,9 +122,10 @@ fn create(
         }
     }
 
-    // Per-request unlock: an encrypted store needs a valid PIN to persist the
-    // key. A cleartext (v1) store ignores the PIN for backwards compatibility.
-    let session = resolve_session(store, request.pin.as_deref())?;
+    // Per-request unlock: the active provider supplies the master key. With
+    // `pin` a valid PIN is required; with `keyring`/`tpm2` the request's `pin`
+    // is ignored. A cleartext (v1) store needs no key at all.
+    let session = store.resolve_session(request.pin.as_deref())?;
 
     let user_verified =
         config.require_uv_on_register() || request.user_verification.as_deref() == Some("required");
@@ -204,7 +204,7 @@ fn get(
             .iter()
             .map(|descriptor| descriptor.id.as_str()),
     )?;
-    let session = resolve_session(store, request.pin.as_deref())?;
+    let session = store.resolve_session(request.pin.as_deref())?;
     let stored = match &session {
         Some(session) => store.find_with(session, &request.rp_id, Some(&allow))?,
         None => store.find(&request.rp_id, Some(&allow))?,
@@ -224,7 +224,7 @@ fn get_usernameless(
     request: &GetRequest,
 ) -> Result<NativeResponse, Error> {
     let rp_id = request.rp_id.as_str();
-    let session = resolve_session(store, request.pin.as_deref())?;
+    let session = store.resolve_session(request.pin.as_deref())?;
 
     // The extension resolved the picker: sign with exactly that credential.
     if let Some(encoded) = &request.credential_id {
@@ -344,8 +344,9 @@ fn sign_assertion(
 
 /// Lists the resident credentials for a relying party.
 ///
-/// On an encrypted store the PIN is validated before any metadata is read, so a
-/// wrong PIN cannot be used to enumerate which users exist.
+/// On an encrypted store the provider session is resolved before any metadata
+/// is read, so an unavailable key (wrong PIN, wiped keyring entry, missing TPM)
+/// cannot be used to enumerate which users exist.
 fn discoverable(
     config: &Config,
     store: &CredentialStore,
@@ -353,7 +354,7 @@ fn discoverable(
 ) -> Result<NativeResponse, Error> {
     config.validate_origin(&request.origin, &request.rp_id)?;
 
-    let _session = resolve_session(store, request.pin.as_deref())?;
+    let _session = store.resolve_session(request.pin.as_deref())?;
 
     let credentials = store
         .list_discoverable(&request.rp_id)?
@@ -379,25 +380,6 @@ fn wire_discoverable(entry: DiscoverableEntry) -> DiscoverableCredential {
         last_used_at: entry.last_used_at,
         created_at: entry.created_at,
     }
-}
-
-/// Schema version at which the database is encrypted at rest.
-const ENCRYPTED_SCHEMA_VERSION: u32 = 2;
-
-/// Resolves the per-request [`PinSession`] for the current frame.
-///
-/// A cleartext (v1) store returns `None` and needs no PIN (Phase 1 compat). An
-/// encrypted (v2) store requires a valid PIN and derives the key fresh for this
-/// request; nothing is cached between frames.
-fn resolve_session(
-    store: &CredentialStore,
-    pin: Option<&str>,
-) -> Result<Option<PinSession>, Error> {
-    if store.migration_status()?.schema_version < ENCRYPTED_SCHEMA_VERSION {
-        return Ok(None);
-    }
-    let pin = pin.ok_or(Error::InvalidPin)?;
-    store.unlock(pin).map(Some)
 }
 
 /// Whether a registration asked for a resident (discoverable) credential.
