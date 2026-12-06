@@ -2,16 +2,17 @@
 //! logging on stderr and delegate to the library.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use immurok_passkey::Error;
 use immurok_passkey::cli::install::{self, HOST_NAME, InstallOptions};
 use immurok_passkey::cli::{self as commands};
-use immurok_passkey::storage::sqlite::CredentialStore;
+use immurok_passkey::storage::sqlite::{CredentialStore, default_db_path};
 use immurok_passkey::{Config, run_host};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +39,11 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Manage at-rest encryption: the PIN is always read from stdin.
+    Pin {
+        #[command(subcommand)]
+        action: PinAction,
+    },
     /// List stored credentials.
     List,
     /// Revoke a credential by hexadecimal prefix of its credential id.
@@ -47,12 +53,32 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PinAction {
+    /// Report whether the store is encrypted and its schema version.
+    Status,
+    /// Encrypt every credential with a PIN read from stdin (v1 -> v2).
+    Migrate,
+    /// Re-encrypt the store with a new PIN read from stdin.
+    Rotate,
+}
+
 fn main() -> ExitCode {
     init_tracing();
 
     let args: Vec<OsString> = std::env::args_os().collect();
 
     if is_cli_invocation(&args) {
+        // The PIN must never travel through argv (shell history, `ps`). The
+        // message is fixed: clap would echo the rejected token, leaking it.
+        if pin_has_unexpected_argument(&args) {
+            eprintln!("{PIN_ARGUMENT_REJECTED}");
+            return ExitCode::from(2);
+        }
+        if has_pin_argument(&args) {
+            eprintln!("error: the PIN is read from stdin, never from command-line arguments");
+            return ExitCode::from(2);
+        }
         let cli = match Cli::try_parse_from(&args) {
             Ok(cli) => cli,
             Err(err) => {
@@ -62,10 +88,13 @@ fn main() -> ExitCode {
             }
         };
         return match run_cli(cli.command) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => code,
             Err(err) => {
-                tracing::error!(error = %err, "command failed");
-                ExitCode::FAILURE
+                // Always visible, independent of `RUST_LOG`; `tracing` keeps the
+                // structured detail for whoever wants it.
+                eprintln!("error: {err}");
+                tracing::debug!(error = %err, "command failed");
+                error_exit_code(&err)
             }
         };
     }
@@ -102,11 +131,90 @@ fn main() -> ExitCode {
 fn is_cli_invocation(args: &[OsString]) -> bool {
     matches!(
         args.get(1).and_then(|arg| arg.to_str()),
-        Some("install" | "list" | "revoke" | "--help" | "-h" | "--version" | "-V")
+        Some("install" | "pin" | "list" | "revoke" | "--help" | "-h" | "--version" | "-V")
     )
 }
 
-fn run_cli(command: Command) -> Result<(), Error> {
+/// Whether the invocation tries to pass the PIN as an argument.
+///
+/// `--pin` is not a declared option on purpose: the PIN is read from stdin. The
+/// value is never printed, so a `--pin=secret` attempt cannot leak it to logs.
+fn has_pin_argument(args: &[OsString]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        arg.to_str()
+            .is_some_and(|text| text == "--pin" || text.starts_with("--pin="))
+    })
+}
+
+/// Tokens accepted after the `pin` subcommand.
+const PIN_TOKENS: [&str; 5] = ["status", "migrate", "rotate", "-h", "--help"];
+
+/// Fixed rejection message for an unexpected `pin` argument. It never echoes
+/// the offending token, because that token may be the PIN itself.
+const PIN_ARGUMENT_REJECTED: &str =
+    "error: unexpected argument for 'pin'; the PIN is read from stdin";
+
+/// Whether `pin` was invoked with any token outside [`PIN_TOKENS`].
+///
+/// `immurok-passkey pin migrate 1234` would otherwise reach clap, whose
+/// `unexpected argument '1234' found` message echoes the PIN.
+fn pin_has_unexpected_argument(args: &[OsString]) -> bool {
+    if args.get(1).and_then(|arg| arg.to_str()) != Some("pin") {
+        return false;
+    }
+    args.iter().skip(2).any(|arg| {
+        arg.to_str()
+            .is_none_or(|token| !PIN_TOKENS.contains(&token))
+    })
+}
+
+/// Reads one PIN: from the terminal without echo when stdin is a TTY, from
+/// stdin when it is a pipe. Both paths return a zeroizing buffer.
+fn read_pin(prompt: &str) -> Result<Zeroizing<String>, Error> {
+    if std::io::stdin().is_terminal() {
+        read_pin_from_terminal(prompt)
+    } else {
+        read_pin_from_pipe(prompt)
+    }
+}
+
+/// TTY path: the prompt goes to stderr and `rpassword` turns echo off while
+/// reading from the terminal, so the PIN is neither displayed nor kept in the
+/// shell history. Not covered by automated tests: it needs a pseudo-terminal.
+fn read_pin_from_terminal(prompt: &str) -> Result<Zeroizing<String>, Error> {
+    {
+        let stderr = std::io::stderr();
+        let mut prompt_out = stderr.lock();
+        write!(prompt_out, "{prompt}")
+            .and_then(|()| prompt_out.flush())
+            .map_err(|err| Error::HostInternal(format!("write PIN prompt: {err}")))?;
+    }
+    let pin = rpassword::read_password()
+        .map_err(|err| Error::HostInternal(format!("read PIN from the terminal: {err}")))?;
+    let pin = Zeroizing::new(pin);
+    commands::pin::validate_pin(&pin)?;
+    Ok(pin)
+}
+
+/// Pipe path: one bounded line from stdin, with the prompt on stderr so stdout
+/// keeps only command results.
+fn read_pin_from_pipe(prompt: &str) -> Result<Zeroizing<String>, Error> {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stderr = std::io::stderr();
+    let mut prompt_out = stderr.lock();
+    commands::pin::read_pin(&mut reader, prompt, &mut prompt_out)
+}
+
+/// Usage errors exit 2; every other failure exits 1.
+fn error_exit_code(err: &Error) -> ExitCode {
+    match err {
+        Error::InvalidRequest(_) => ExitCode::from(2),
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn run_cli(command: Command) -> Result<ExitCode, Error> {
     match command {
         Command::Install {
             extension_id,
@@ -138,19 +246,62 @@ fn run_cli(command: Command) -> Result<(), Error> {
                     "only Firefox was configured; pass --extension-id to install the Chromium family too",
                 )?;
             }
-            print_line(&mut stdout, &format!("host name: {HOST_NAME}"))
+            print_line(&mut stdout, &format!("host name: {HOST_NAME}"))?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::List => {
             let store = CredentialStore::open_default()?;
             let mut stdout = std::io::stdout().lock();
-            commands::list(&store, &mut stdout)
+            commands::list(&store, &mut stdout)?;
+            Ok(ExitCode::SUCCESS)
         }
+        Command::Pin { action } => match action {
+            PinAction::Status => pin_status(),
+            PinAction::Migrate => {
+                // Read and validate the PIN first: an out-of-range PIN must not
+                // create or open the database.
+                let pin = read_pin("PIN: ")?;
+                let mut store = CredentialStore::open_default()?;
+                let mut stdout = std::io::stdout().lock();
+                commands::pin::migrate(&mut store, pin.as_str(), &mut stdout)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            PinAction::Rotate => {
+                let old_pin = read_pin("current PIN: ")?;
+                let new_pin = read_pin("new PIN: ")?;
+                let mut store = CredentialStore::open_default()?;
+                let mut stdout = std::io::stdout().lock();
+                commands::pin::rotate(&mut store, old_pin.as_str(), new_pin.as_str(), &mut stdout)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Revoke { prefix } => {
             let mut store = CredentialStore::open_default()?;
             let mut stdout = std::io::stdout().lock();
-            commands::revoke(&mut store, &prefix, &mut stdout)
+            commands::revoke(&mut store, &prefix, &mut stdout)?;
+            Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Reports the store state without ever creating it.
+///
+/// When the database does not exist, `status` prints where it is expected on
+/// stdout and exits 1, leaving the filesystem untouched (the spec forbids
+/// `status` from modifying the store).
+fn pin_status() -> Result<ExitCode, Error> {
+    let path = default_db_path()?;
+    let mut stdout = std::io::stdout().lock();
+    if !path.exists() {
+        print_line(
+            &mut stdout,
+            &format!("no credential store ({})", path.display()),
+        )?;
+        return Ok(ExitCode::FAILURE);
+    }
+    let store = CredentialStore::open(&path)?;
+    commands::pin::status(&store, &mut stdout)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_line(out: &mut impl Write, line: &str) -> Result<(), Error> {

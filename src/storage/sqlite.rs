@@ -822,6 +822,28 @@ impl CredentialStore {
         })
     }
 
+    /// Number of credentials whose key material is encrypted at rest.
+    ///
+    /// Rows without key material (`encrypted_blob IS NULL`) are not counted, so
+    /// this is exactly the number of blobs a PIN rotation re-seals — not the
+    /// number of rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageError`] on SQLite failures.
+    pub fn encrypted_row_count(&self) -> Result<usize, Error> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM credentials WHERE encrypted_blob IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| Error::StorageError(format!("count encrypted rows: {err}")))?;
+        usize::try_from(count)
+            .map_err(|_| Error::StorageError("encrypted row count out of range".to_owned()))
+    }
+
     /// Inserts a new credential. A duplicate `credential_id` fails without
     /// overwriting the existing row.
     ///
@@ -1368,7 +1390,7 @@ impl CredentialStore {
 
 /// Message returned when the database has no encryption metadata.
 const NOT_ENCRYPTED: &str =
-    "credentials database is not encrypted (schema v1): run migrate_to_encrypted first";
+    "credentials database is not encrypted (schema v1): run 'immurok-passkey pin migrate' first";
 
 /// Applies the schema and adds the v2 columns to legacy databases.
 fn ensure_schema(conn: &Connection) -> Result<(), Error> {
