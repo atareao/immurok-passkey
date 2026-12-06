@@ -39,3 +39,12 @@ formato de los blobs y garantizar que cambiar de proveedor re-cifra todo o nada.
 - Keyring: `org.freedesktop.secrets` activo (gnome-keyring) — ya disponible.
 - TPM2: `sudo usermod -aG tss lorenzo` + relogin para acceder a `/dev/tpmrm0`
   (hoy `lorenzo` no está en el grupo y `systemd-creds --user --with-key=tpm2` lo rechaza).
+
+## Cierre
+
+Completado el 2026-12-06. PR #11 fusionado en `development` (commit `9275c16`).
+E2E real sobre la BD: `pin → keyring → tpm2 → pin` sin PinPrompt, 11 credenciales cifradas,
+0 en claro, `master.key.tpm` y entrada del keyring eliminados al volver a `pin`.
+Verificación final: 355 tests Rust + 69 extensión; clippy/fmt limpios con el toolchain
+fijado (1.100.0); CI `rust` y `extension` en verde.
+Follow-ups abiertos en #10 (feature de cargo `tpm2` y `key_epoch`).
