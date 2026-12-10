@@ -2,22 +2,31 @@
 
 ## Estado actual
 
-**PR abierto pendiente de merge.**
+**Fix del ID de extensión mergeado en `development`; sincronización a `main` pendiente de CI.**
 
 | Issue/PR | Estado | Resumen |
 |----------|--------|---------|
-| #19 | 🟡 OPEN | Fija el ID de la extensión con `key` + log de rechazo de origen |
+| #19 | ✅ MERGED | Fija el ID de la extensión con `key` + log de rechazo de origen (merge 06:18) |
+| #20 | 🟡 OPEN | Sincroniza `main` con `development` (`development → main`) — CI en curso |
 
 Issues previos (`#1`, `#3`, `#6`, `#9`, `#10`, `#14`) cerrados y en `main`.
 
-## Rama activa
+## Retomar AQUÍ
 
 ```bash
-git checkout feature/fix-extension-id-pin
-gh pr view 19 --web
+git checkout development && git pull --ff-only origin development
+
+# 1) Comprobar CI del PR #20 y mergearlo
+gh pr checks 20
+gh pr merge 20 --merge          # cuando rust y rust-no-default-features pasen
+
+# 2) Sincronizar main local
+git checkout main && git pull --ff-only origin main
 ```
 
-Al mergear: `git checkout development && git pull`, luego sincronizar `main`.
+Solo queda **mergear el PR #20** cuando pase el CI (extension ✅; rust y
+rust-no-default-features ⏳, ~7 min). No hay cambios de código pendientes:
+`feature/fix-extension-id-pin` ya está dentro de `development`.
 
 ## Verificación rápida
 
