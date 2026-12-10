@@ -244,7 +244,10 @@ Límites de entrada: frame 1 MiB, `challenge` ≤ 1024 bytes, `user.id` ≤ 64 b
    `./target/release/immurok-passkey install --extension-id <ID>` y, si usas
    Firefox, `install --firefox-extension-id immurok-passkey@atareao.es`.
 3. Carga `extension/` como extensión desempaquetada (Chromium) o temporal
-   (Firefox).
+   (Firefox). El ID queda fijado por el campo `key` del manifest
+   (`lfhdmodkilbeaflbeknkkgcjneenllhk`) y **no cambia** aunque muevas la
+   carpeta; usa ese ID en `install --extension-id` y en
+   `allowed_extension_origins`.
 4. Reinicia el navegador para que relea los manifiestos de Native Messaging.
 5. Configura `allowed_rp_ids` con el dominio del RP antes de probar.
 6. Comprueba el registro con `immurok-passkey list` tras el primer registro.
@@ -270,6 +273,7 @@ y abre `http://localhost:8000/harness.html` con `"localhost"` en la allowlist.
 | D12 | Mapeo estable de errores a códigos y decisión de fallback. |
 | D13 | UV veraz en `authData` y límites de entrada antes de criptografía o disco. |
 | D14 | Usernameless con una sola credencial: se selecciona si es única; con 0 o varias, `NOT_ALLOWED`. |
+| D15 | El ID de la extensión se fija con el campo `key` del manifest (`lfhdmodkilbeaflbeknkkgcjneenllhk`), para que no dependa de la ruta de instalación ni provoque rechazos del manifiesto Native Messaging. |
 
 Detalle completo en `PLAN.md` y en `openspec/changes/immurok-passkey-bridge/design.md`.
 
