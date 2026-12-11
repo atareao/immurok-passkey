@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-11
+goal: Los RP con una credencial de immurok ya registrada deben poder añadir
+  passkeys de respaldo de otros proveedores

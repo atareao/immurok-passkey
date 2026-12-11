@@ -82,7 +82,11 @@ Cuando la respuesta es correcta, el hook MUST construir un objeto con `Object.cr
 
 ### Requirement: Fallback transparente
 
-Ante `ok: false`, el hook MUST invocar inmediatamente el método original con las opciones originales, excepto cuando el código sea `INVALID_STATE`, que MUST propagarse como `DOMException` con nombre `InvalidStateError` para impedir registros duplicados.
+Ante `ok: false`, el hook MUST invocar inmediatamente el método original con las opciones
+originales, **incluido** el código `INVALID_STATE`, de modo que el navegador muestre su selector y
+otro proveedor pueda registrar una passkey de respaldo. El fallback MUST NOT reenviar la petición al
+puente (immurok ya declinó y no ha persistido nada), con lo que no se crean credenciales duplicadas
+de immurok. El resto de códigos mantienen el mismo comportamiento.
 
 #### Scenario: Huella fallida
 
@@ -91,8 +95,14 @@ Ante `ok: false`, el hook MUST invocar inmediatamente el método original con la
 
 #### Scenario: Credencial duplicada
 
-- **WHEN** el host devuelve `INVALID_STATE`
-- **THEN** la promesa se rechaza con `InvalidStateError` y no se llama al autenticador nativo
+- **WHEN** el host devuelve `INVALID_STATE` a un `create`
+- **THEN** el hook invoca el método original (selector nativo) sin reenviar la petición al puente
+- **AND** la promesa resuelve con el resultado del autenticador que el usuario elija (p. ej. una passkey de respaldo)
+
+#### Scenario: Sin bucle al puente
+
+- **WHEN** el fallback de `INVALID_STATE` invoca el método original
+- **THEN** no se emite una segunda petición al host nativo para la misma `options`
 
 ### Requirement: Background y manifest
 
