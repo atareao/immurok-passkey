@@ -20,9 +20,7 @@ ssh new_preemer 'sudo -n -u runner podman exec pocketid /app/pocket-id one-time-
 La BD es SQLite en `/home/runner/.local/share/containers/storage/volumes/pocketid-data/_data/pocket-id.db` (no hay `sqlite3` en host; se lee con `python3` en modo `mode=ro`).
 
 ## Pendiente
-- `@react-reviewer`: auditar el cambio de `inject.js`. Si pasa:
-  - `openspec archive invalid-state-fallback`, commit gitmoji (`✨ feat(extension): fallback en INVALID_STATE para passkeys de respaldo`), PR a `development`.
-  - Documentar en `docs/webauthn-bridge.md` (tabla de códigos: `INVALID_STATE` ahora con fallback).
+- **PR #22** (`feature/invalid-state-fallback → development`): change archivado, spec mergeada, commit gitmoji y docs actualizadas. Auditoría `@react-reviewer` APROBADA. CI: `extension` pass; `rust`/`rust-no-default-features` pendientes de confirmar.
 - E2E manual: RP con credencial immurok ya registrada → *Add passkey* → aparece el selector nativo y se puede añadir una passkey de respaldo (Bitwarden/otra) SIN desactivar la extensión.
 - Mergear PR #20 (`development → main`) si sigue abierto: `gh pr checks 20 && gh pr merge 20 --merge`.
 - Recomendación operativa: registrar 2ª passkey de respaldo en `pocketid.preemer.es` (sigue con un solo admin).
