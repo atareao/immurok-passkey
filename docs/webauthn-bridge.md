@@ -174,7 +174,7 @@ Respuesta con error:
 | `INVALID_REQUEST` | JSON o esquema inválido, límites excedidos | Sí |
 | `UNSUPPORTED_ACTION` | `action` desconocida | Sí |
 | `ORIGIN_NOT_ALLOWED` | Origen o `rpId` fuera de allowlist, o no emparejados | Sí |
-| `INVALID_STATE` | Credencial excluida ya registrada | **No**: `DOMException` `InvalidStateError` |
+| `INVALID_STATE` | Credencial excluida ya registrada | Sí (fallback nativo; immurok no persiste nada) |
 | `NOT_ALLOWED` | Sin credencial, o `allowCredentials` vacío con 0 o ≥2 credenciales del RP | Sí |
 | `USER_VERIFICATION_FAILED` | `OK:NO_MATCH` | Sí |
 | `DAEMON_UNAVAILABLE` | Socket ausente, permiso denegado, `DENY:*`, `ERROR:*` | Sí |
@@ -183,10 +183,14 @@ Respuesta con error:
 | `CRYPTO_ERROR` | Clave o firma inválida | Sí |
 | `HOST_INTERNAL` | Cualquier otro fallo interno | Sí |
 
-La extensión aplica fallback (ejecuta el método original del navegador) salvo en
-`INVALID_STATE`, para no duplicar credenciales. Si el host responde `ok: true` y
-la reconstrucción de la credencial falla en `create`, se rechaza con
-`UnknownError` en lugar de delegar, por el mismo motivo.
+La extensión aplica fallback (ejecuta el método original del navegador) en todos
+los casos de `ok: false`, **incluido `INVALID_STATE`**. `INVALID_STATE` (guard de
+`excludeCredentials` del host) no persiste credencial, así que el fallback
+permite que otro autenticador registre una passkey de respaldo sin crear
+duplicados de immurok. Se mantienen **sin fallback** por seguridad:
+reconstrucción fallida tras `ok: true` en `create` (se rechaza con
+`UnknownError`), `BRIDGE_TIMEOUT` en `create`, `UNLOCK_UNAVAILABLE`,
+`CANCELLED` e `INVALID_PIN`.
 
 ## Modelo de datos
 
@@ -244,7 +248,10 @@ Límites de entrada: frame 1 MiB, `challenge` ≤ 1024 bytes, `user.id` ≤ 64 b
    `./target/release/immurok-passkey install --extension-id <ID>` y, si usas
    Firefox, `install --firefox-extension-id immurok-passkey@atareao.es`.
 3. Carga `extension/` como extensión desempaquetada (Chromium) o temporal
-   (Firefox).
+   (Firefox). El ID queda fijado por el campo `key` del manifest
+   (`lfhdmodkilbeaflbeknkkgcjneenllhk`) y **no cambia** aunque muevas la
+   carpeta; usa ese ID en `install --extension-id` y en
+   `allowed_extension_origins`.
 4. Reinicia el navegador para que relea los manifiestos de Native Messaging.
 5. Configura `allowed_rp_ids` con el dominio del RP antes de probar.
 6. Comprueba el registro con `immurok-passkey list` tras el primer registro.
@@ -262,7 +269,7 @@ y abre `http://localhost:8000/harness.html` con `"localhost"` en la allowlist.
 | D4 | Librería con toda la lógica y `main.rs` fino. |
 | D5 | COSE_Key con encoder manual determinista; `attestationObject` con `ciborium`. |
 | D6 | Clave privada en PKCS#8 DER; `credential_id` de 32 bytes con `OsRng`. |
-| D7 | Error de wire `{code, message}` y fallback por código salvo `INVALID_STATE`. |
+| D7 | Error de wire `{code, message}` y fallback por código, incluido `INVALID_STATE` (no persiste credencial). |
 | D8 | Un único manifest MV3 (`service_worker` + `scripts`) para Chrome ≥121 y Firefox ≥128. |
 | D9 | La extensión reconstruye la credencial con prototipos capturados al arrancar. |
 | D10 | Defensa en profundidad: allowlist, `origin`↔`rpId`, permisos, errores públicos. |
@@ -270,6 +277,7 @@ y abre `http://localhost:8000/harness.html` con `"localhost"` en la allowlist.
 | D12 | Mapeo estable de errores a códigos y decisión de fallback. |
 | D13 | UV veraz en `authData` y límites de entrada antes de criptografía o disco. |
 | D14 | Usernameless con una sola credencial: se selecciona si es única; con 0 o varias, `NOT_ALLOWED`. |
+| D15 | El ID de la extensión se fija con el campo `key` del manifest (`lfhdmodkilbeaflbeknkkgcjneenllhk`), para que no dependa de la ruta de instalación ni provoque rechazos del manifiesto Native Messaging. |
 
 Detalle completo en `PLAN.md` y en `openspec/changes/immurok-passkey-bridge/design.md`.
 

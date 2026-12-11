@@ -1,6 +1,6 @@
 [package]
 name = "immurok-passkey"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "WebAuthn/Passkey native messaging bridge for the immurok BLE fingerprint authenticator"
 license = "MIT OR Apache-2.0"

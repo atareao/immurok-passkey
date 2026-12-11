@@ -10,6 +10,7 @@ use serde::Deserialize;
 use url::{Host, Url};
 
 use crate::error::Error;
+use tracing::warn;
 
 /// Default daemon socket verified against `immurok/app-linux-rs`.
 pub const DEFAULT_SOCKET: &str = "/run/immurok/pam.sock";
@@ -325,12 +326,25 @@ impl Config {
         }
         match caller {
             Some(value) if self.extension_origin_allowed(value) => Ok(()),
-            Some(value) => Err(Error::OriginNotAllowed(format!(
-                "extension origin `{value}` is not allowed"
-            ))),
-            None => Err(Error::OriginNotAllowed(
-                "missing browser extension origin argument".to_owned(),
-            )),
+            Some(value) => {
+                warn!(
+                    received = %value,
+                    allowed = ?self.allowed_extension_origins,
+                    "extension origin rejected: not in allowlist"
+                );
+                Err(Error::OriginNotAllowed(format!(
+                    "extension origin `{value}` is not allowed"
+                )))
+            }
+            None => {
+                warn!(
+                    allowed = ?self.allowed_extension_origins,
+                    "extension origin rejected: missing caller argument"
+                );
+                Err(Error::OriginNotAllowed(
+                    "missing browser extension origin argument".to_owned(),
+                ))
+            }
         }
     }
 }

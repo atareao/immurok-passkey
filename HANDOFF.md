@@ -1,46 +1,43 @@
-# Handoff — immurok-passkey — 2026-12-07
+# Handoff — immurok-passkey — 2026-12-11
 
-## Estado actual
+## Objetivo de la sesión
+1. (cerrado) Diagnosticar el "no detecta el puente desde Brave" al registrar passkeys en Pocket ID.
+2. (en curso) Change OpenSpec `invalid-state-fallback`: permitir passkeys de respaldo haciendo fallback ante `INVALID_STATE`.
 
-**Todos los issues cerrados. Repositorio limpio.**
+## Estado
+- Hecho: causa raíz del fallo original — **la allowlist `allowed_rp_ids` es comparación EXACTA por host** y el usuario probaba `pocketid.atareao.es`, no listada → el host devolvía `ORIGIN_NOT_ALLOWED` → fallback nativo → "no detecta".
+- Hecho: `~/.config/immurok-passkey/config.toml` con `pocketid.atareao.es` y `pocketid.preemer.es` (+ backups `config.toml.bak-*`). Ahora: `["pocketid.territoriolinux.es", "pocketid.atareao.es", "pocketid.preemer.es", "gitea.territoriolinux.es", "localhost"]`.
+- **Recuperado el acceso a `pocketid.preemer.es`** (incidente: la única passkey era "Bitwarden Passkey", que falló; único usuario `atareao` es el único admin → token de un solo uso). Ahora la credencial registrada es **immurok**; la de Bitwarden se eliminó.
+- Hecho: change `invalid-state-fallback` (issue #21): proposal + design + specs + tasks validados (`openspec validate`). RED→GREEN completado por `@frontend-dev`: `extension/inject.js` ya no lanza `InvalidStateError` ante `INVALID_STATE` → fallback nativo sin reenviar al puente. Tests 72/72 verdes; `cargo test/clippy/fmt` OK.
+- Rama actual: `feature/invalid-state-fallback` (desde `development`). Pendiente de auditoría y cierre.
 
-| Issue | Estado | Resumen |
-|-------|--------|---------|
-| #1 | ✅ CLOSED | Puente WebAuthn/Passkey (Rust + MV3 extension) |
-| #3 | ✅ CLOSED | Fase 2: cifrado en reposo y credenciales residentes |
-| #6 | ✅ CLOSED | CLI de PIN (migrate / rotate / status) |
-| #9 | ✅ CLOSED | Proveedores de desbloqueo (keyring + TPM2) |
-| #10 | ✅ CLOSED | Follow-ups Fase 4 (tpm2 opcional + epoch guard) |
-| #14 | ✅ CLOSED | Fix test flaky stale epoch |
-
-## Rama activa
-
+## Incidente Pocket ID (procedimiento, para reutilizar)
+Recuperación del admin bloqueado (passwordless) en F2/Podman (`new_preemer`, volumen `pocketid-data`):
 ```bash
-git checkout main && git pull
+ssh new_preemer 'sudo -n -u runner podman exec pocketid /app/pocket-id one-time-access-token atareao'
+# imprime URL https://pocketid.preemer.es/lc/<token> válida 1h; añadir passkey en los primeros 10 min
 ```
+La BD es SQLite en `/home/runner/.local/share/containers/storage/volumes/pocketid-data/_data/pocket-id.db` (no hay `sqlite3` en host; se lee con `python3` en modo `mode=ro`).
 
-Todo fusionado en `main` (y sincronizado con `development`).
+## Pocket ID `preemer` — estado final (2026-12-11)
+- `pocketid.preemer.es` (new_preemer, Podman rootless `runner`, v3.0.0) tenía un único usuario `atareao` (único admin) con una sola passkey de Bitwarden que falló → quedó fuera.
+- Recuperado con `one-time-access-token` (SSH) y ampliado a **3 credenciales**: `immurok` (escritorio BLE), `Android` y `Bitwarden Passkey` (móvil). Ya no hay punto único de fallo.
+- El flujo ES→móvil por caBLE (QR) **no funciona** en escritorio Brave/Linux (falla igual con immurok desactivado ⇒ es del navegador, no de immurok). Alternativa usada: login code `/lc/<token>` abierto en el móvil → Add passkey con el authenticator del móvil.
+- Trampa del login code: `/lc/<token>` redirige a `/login/alternative/code?code=<token>`; si el campo no se prerrellena hay que **teclear el código a mano** (12 chars) y pulsar Sign in. El código se canjea con `exchangeOneTimeAccessToken` solo al pulsar.
+- Recomendación: borrar credenciales que no funcionen para no confundir; mantener immurok + 1 móvil como mínimo.
 
-## Verificación rápida
+## Pendiente
+- ✅ **PR #22 MERGEADO en `development`** (commit 03e597b): change archivado, spec `browser-extension` mergeada, docs y plan actualizados. Auditoría `@react-reviewer` APROBADA; CI completa en verde. Rama limpiada.
+- E2E manual: RP con credencial immurok ya registrada → *Add passkey* → aparece el selector nativo y se puede añadir una passkey de respaldo (Bitwarden/otra) SIN desactivar la extensión.
+- Mergear PR #20 (`development → main`) si sigue abierto: `gh pr checks 20 && gh pr merge 20 --merge`.
+- Recomendación operativa: registrar 2ª passkey de respaldo en `pocketid.preemer.es` (sigue con un solo admin).
 
-```bash
-cd /data/rust/immurok-passkey
-cargo test --all && cargo test --all --no-default-features && just ext-check && just ext-test
-cargo fmt --all --check && cargo clippy --all-targets -- -D warnings
-```
+## Metodología / reglas
+SDD + TDD (spec en `openspec/` antes de código). Rama `feature/*` desde `development`; PR a `development` vía `gh`; hotfix desde `main`. Commits gitmoji + conventional commits. Verificación: `cargo test --all`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `just ext-check`, `just ext-test`.
 
-## Próximos pasos sugeridos
-
-1. **Publicación en stores**: workflow CI para Chrome Web Store y Firefox AMO ya existe (PR #18). Queda ejecutarlo manualmente.
-2. **Follow-ups documentados en HANDOFF anterior**:
-
-- Reintento automático ante `rekey conflict`.
-- Política de PCR del TPM.
-- UI de cambio de proveedor/PIN en la extensión.
-- MFA combinado.
-
-## Notas operativas
-
-- Extensión desempaquetada: `~/.local/share/immurok-passkey/e2e-ext` (ID `cobjhhpjikhhomibhgaplgdbblcjpkbl`).
-- Harness: `python3 -m http.server 9001 --bind 127.0.0.1 --directory extension/test` → `http://localhost:9001/harness.html`.
-- TPM sin relogin: ACL en `/dev/tpmrm0` + regla udev.
+## Riesgos y notas
+- **Regla de oro**: cada RP se añade **host a host** en `allowed_rp_ids`; sin comodines. Lo no listado → fallback nativo.
+- El host nativo se lanza fresco en cada `sendNativeMessage`: los cambios de config se aplican sin reiniciar Brave (basta recargar la pestaña del RP).
+- Tras cargar/recargar la extensión, los `content_scripts` solo actúan en páginas cargadas **después**: recargar la pestaña del RP antes de probar.
+- immurok NO aparece como opción en el diálogo de Brave: sustituye el diálogo y dispara la huella BLE directamente.
+- El guard de duplicados vive en el host (`src/webauthn/flow.rs`, `excludeCredentials`); el cliente solo decide el fallback.
