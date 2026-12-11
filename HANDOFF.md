@@ -19,6 +19,13 @@ ssh new_preemer 'sudo -n -u runner podman exec pocketid /app/pocket-id one-time-
 ```
 La BD es SQLite en `/home/runner/.local/share/containers/storage/volumes/pocketid-data/_data/pocket-id.db` (no hay `sqlite3` en host; se lee con `python3` en modo `mode=ro`).
 
+## Pocket ID `preemer` — estado final (2026-12-11)
+- `pocketid.preemer.es` (new_preemer, Podman rootless `runner`, v3.0.0) tenía un único usuario `atareao` (único admin) con una sola passkey de Bitwarden que falló → quedó fuera.
+- Recuperado con `one-time-access-token` (SSH) y ampliado a **3 credenciales**: `immurok` (escritorio BLE), `Android` y `Bitwarden Passkey` (móvil). Ya no hay punto único de fallo.
+- El flujo ES→móvil por caBLE (QR) **no funciona** en escritorio Brave/Linux (falla igual con immurok desactivado ⇒ es del navegador, no de immurok). Alternativa usada: login code `/lc/<token>` abierto en el móvil → Add passkey con el authenticator del móvil.
+- Trampa del login code: `/lc/<token>` redirige a `/login/alternative/code?code=<token>`; si el campo no se prerrellena hay que **teclear el código a mano** (12 chars) y pulsar Sign in. El código se canjea con `exchangeOneTimeAccessToken` solo al pulsar.
+- Recomendación: borrar credenciales que no funcionen para no confundir; mantener immurok + 1 móvil como mínimo.
+
 ## Pendiente
 - ✅ **PR #22 MERGEADO en `development`** (commit 03e597b): change archivado, spec `browser-extension` mergeada, docs y plan actualizados. Auditoría `@react-reviewer` APROBADA; CI completa en verde. Rama limpiada.
 - E2E manual: RP con credencial immurok ya registrada → *Add passkey* → aparece el selector nativo y se puede añadir una passkey de respaldo (Bitwarden/otra) SIN desactivar la extensión.
