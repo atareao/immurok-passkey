@@ -26,6 +26,10 @@ La BD es SQLite en `/home/runner/.local/share/containers/storage/volumes/pocketi
 - Trampa del login code: `/lc/<token>` redirige a `/login/alternative/code?code=<token>`; si el campo no se prerrellena hay que **teclear el código a mano** (12 chars) y pulsar Sign in. El código se canjea con `exchangeOneTimeAccessToken` solo al pulsar.
 - Recomendación: borrar credenciales que no funcionen para no confundir; mantener immurok + 1 móvil como mínimo.
 
+## Release
+- **v0.3.0 publicado** (2026-12-11): tag sobre `main`, Release de GitHub con `immurok-passkey-0.3.0.zip` (Chrome) y `immurok-passkey-0.3.0-firefox.zip`. Incluye el fix del ID de extensión (#19) y el fallback `INVALID_STATE` (#22).
+- Pendiente manual: publicar en stores con `publish-stores.yml` (workflow_dispatch; requiere secretos CWS_* y AMO_*).
+
 ## Pendiente
 - ✅ **PR #22 MERGEADO en `development`** (commit 03e597b): change archivado, spec `browser-extension` mergeada, docs y plan actualizados. Auditoría `@react-reviewer` APROBADA; CI completa en verde. Rama limpiada.
 - E2E manual: RP con credencial immurok ya registrada → *Add passkey* → aparece el selector nativo y se puede añadir una passkey de respaldo (Bitwarden/otra) SIN desactivar la extensión.
