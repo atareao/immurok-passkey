@@ -420,3 +420,54 @@ test("fase 2: get propaga userVerification al host", async () => {
   sandbox.emit(assertionResponse({ id: sandbox.lastRequest().id }));
   await promise;
 });
+
+/* -------------------------------------------------------------------- *
+ * invalid-state-fallback: INVALID_STATE hace fallback al nativo
+ * -------------------------------------------------------------------- */
+
+test("invalid-state-fallback: create con INVALID_STATE -> fallback nativo (sin reenviar al puente)", async () => {
+  const sandbox = buildSandbox();
+  const promise = sandbox.credentials.create({
+    publicKey: {
+      challenge: CHALLENGE,
+      rp: { id: RP_ID, name: "Example" },
+      user: { id: new Uint8Array([9, 9]), name: "alice", displayName: "Alice" },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }]
+    }
+  });
+  await tick();
+
+  const request = sandbox.lastRequest();
+  assert.equal(request.action, "create");
+
+  sandbox.emit({ id: request.id, ok: false, error: { code: "INVALID_STATE", message: "Credential already exists" } });
+  const result = await promise;
+
+  assert.equal(result, "native-create");
+  assert.equal(sandbox.nativeCalls.length, 1, "se delega al autenticador nativo exactamente una vez");
+  assert.equal(sandbox.nativeCalls[0].action, "create");
+  assert.equal(sandbox.posts.length, 1, "NO se reenvia la peticion al puente tras el fallback");
+});
+
+test("invalid-state-fallback: get con INVALID_STATE -> fallback nativo", async () => {
+  const sandbox = buildSandbox();
+  const promise = sandbox.credentials.get({
+    publicKey: {
+      challenge: CHALLENGE,
+      rpId: RP_ID,
+      allowCredentials: [{ type: "public-key", id: new Uint8Array([1, 2]) }]
+    }
+  });
+  await tick();
+
+  const request = sandbox.lastRequest();
+  assert.equal(request.action, "get");
+
+  sandbox.emit({ id: request.id, ok: false, error: { code: "INVALID_STATE", message: "Invalid state" } });
+  const result = await promise;
+
+  assert.equal(result, "native-get");
+  assert.equal(sandbox.nativeCalls.length, 1);
+  assert.equal(sandbox.nativeCalls[0].action, "get");
+  assert.equal(sandbox.posts.length, 1, "NO se reenvia la peticion al puente tras el fallback");
+});

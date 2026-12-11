@@ -3,9 +3,9 @@
  *
  * Intercepta navigator.credentials.create/get cuando llega `publicKey`,
  * serializa la peticion en base64url y la envia al content script por
- * window.postMessage. Si el host nativo falla (salvo INVALID_STATE) delega en
- * el metodo original del navegador; en create un timeout del puente no delega
- * para no duplicar la credencial (posible persistencia con respuesta perdida).
+ * window.postMessage. Si el host nativo falla, delega en el metodo original
+ * del navegador; en create un timeout del puente no delega para no duplicar
+ * la credencial (posible persistencia con respuesta perdida).
  *
  * `get` sin allowCredentials (o con `mediation:"conditional"`) se trata como
  * usernameless: se pide `discoverable` y el content script (ISOLATED) recoge
@@ -642,12 +642,6 @@
       }
 
       const code = response && response.error ? response.error.code : undefined;
-      if (code === "INVALID_STATE") {
-        const message =
-          (response.error && response.error.message) ||
-          "The authenticator already contains a credential for this account";
-        throw new DOMException(message, "InvalidStateError");
-      }
       if (code === "UNLOCK_UNAVAILABLE") {
         // El proveedor de desbloqueo del host (keyring/TPM) no tiene el
         // material: ni la extension ni el selector nativo lo pueden aportar.

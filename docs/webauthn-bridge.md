@@ -174,7 +174,7 @@ Respuesta con error:
 | `INVALID_REQUEST` | JSON o esquema inválido, límites excedidos | Sí |
 | `UNSUPPORTED_ACTION` | `action` desconocida | Sí |
 | `ORIGIN_NOT_ALLOWED` | Origen o `rpId` fuera de allowlist, o no emparejados | Sí |
-| `INVALID_STATE` | Credencial excluida ya registrada | **No**: `DOMException` `InvalidStateError` |
+| `INVALID_STATE` | Credencial excluida ya registrada | Sí (fallback nativo; immurok no persiste nada) |
 | `NOT_ALLOWED` | Sin credencial, o `allowCredentials` vacío con 0 o ≥2 credenciales del RP | Sí |
 | `USER_VERIFICATION_FAILED` | `OK:NO_MATCH` | Sí |
 | `DAEMON_UNAVAILABLE` | Socket ausente, permiso denegado, `DENY:*`, `ERROR:*` | Sí |
@@ -183,10 +183,14 @@ Respuesta con error:
 | `CRYPTO_ERROR` | Clave o firma inválida | Sí |
 | `HOST_INTERNAL` | Cualquier otro fallo interno | Sí |
 
-La extensión aplica fallback (ejecuta el método original del navegador) salvo en
-`INVALID_STATE`, para no duplicar credenciales. Si el host responde `ok: true` y
-la reconstrucción de la credencial falla en `create`, se rechaza con
-`UnknownError` en lugar de delegar, por el mismo motivo.
+La extensión aplica fallback (ejecuta el método original del navegador) en todos
+los casos de `ok: false`, **incluido `INVALID_STATE`**. `INVALID_STATE` (guard de
+`excludeCredentials` del host) no persiste credencial, así que el fallback
+permite que otro autenticador registre una passkey de respaldo sin crear
+duplicados de immurok. Se mantienen **sin fallback** por seguridad:
+reconstrucción fallida tras `ok: true` en `create` (se rechaza con
+`UnknownError`), `BRIDGE_TIMEOUT` en `create`, `UNLOCK_UNAVAILABLE`,
+`CANCELLED` e `INVALID_PIN`.
 
 ## Modelo de datos
 
@@ -265,7 +269,7 @@ y abre `http://localhost:8000/harness.html` con `"localhost"` en la allowlist.
 | D4 | Librería con toda la lógica y `main.rs` fino. |
 | D5 | COSE_Key con encoder manual determinista; `attestationObject` con `ciborium`. |
 | D6 | Clave privada en PKCS#8 DER; `credential_id` de 32 bytes con `OsRng`. |
-| D7 | Error de wire `{code, message}` y fallback por código salvo `INVALID_STATE`. |
+| D7 | Error de wire `{code, message}` y fallback por código, incluido `INVALID_STATE` (no persiste credencial). |
 | D8 | Un único manifest MV3 (`service_worker` + `scripts`) para Chrome ≥121 y Firefox ≥128. |
 | D9 | La extensión reconstruye la credencial con prototipos capturados al arrancar. |
 | D10 | Defensa en profundidad: allowlist, `origin`↔`rpId`, permisos, errores públicos. |
